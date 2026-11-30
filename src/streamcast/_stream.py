@@ -65,6 +65,7 @@ from streamcast import (
     _versions,
 )
 from streamcast._codec import compile_codec
+from streamcast._columns import Columns, parse
 from streamcast._errors import (
     Close,
     IngestFailed,
@@ -171,6 +172,7 @@ class StreamHandle:
         "_max_replay",
         "_name",
         "_owned",
+        "_parsed",
         "_replay_published",
         "_retired",
         "_retirement",
@@ -291,11 +293,35 @@ class StreamHandle:
             if declared_live is None
             else tuple(declared_live.names)
         )
-        # The declared columns as Arrow — what `where=` and the codec read —
-        # and the wire conversions they need, compiled once. A stream of
-        # scalars gets `NONE`, and pays for none of it on the hot path.
+        # The declared columns as Arrow, the source of the stream's shape.
         self._declared = _log.declared(log.schema) if log is not None else declared_live
-        self._codec = compile_codec(self._declared)
+        # The shape a subscriber is told at subscribe, built once. None for a
+        # stream with no log: there are no declared columns to publish. Without
+        # `streamcast_ts`, which no frame carries — see `_log.declared`.
+        self._shape = (
+            None if self._declared is None else _schema.from_arrow(self._declared)
+        )
+        # That shape read back as columns — what `where=` and the codec read —
+        # and the wire conversions they need, compiled once. Read from the
+        # greeting's JSON rather than from the Arrow, because a client compiles
+        # its codec from that same JSON with `_columns.parse`: one reading at
+        # both ends, so a column cannot convert one way here and another
+        # there. A stream of scalars gets `NONE`, and pays for none of it on
+        # the hot path.
+        #
+        # A log with no columns of the application's own — litelink creates one
+        # whose only column is `streamcast_ts` — publishes an empty
+        # `properties`. `parse` refuses that as a declaration, and rightly; as
+        # a reading of a log it means no columns to convert, so it is read as
+        # exactly that rather than refusing a log this handle already serves.
+        self._parsed = (
+            None
+            if self._declared is None
+            else Columns(())
+            if not self._declared.names
+            else parse(_schema.from_arrow(self._declared))
+        )
+        self._codec = compile_codec(self._parsed)
         # **The same check a log would make, with no log.** litelink's own
         # `validate_row` — the DDL and helpers `append` uses — so a live-only
         # stream accepts exactly the rows a durable one would, and attaching
@@ -350,12 +376,6 @@ class StreamHandle:
         # Superseded connections being closed, held so the tasks are not
         # collected mid-close.
         self._closing: set[asyncio.Task[None]] = set()
-        # The shape a subscriber is told at subscribe, built once. None for a
-        # stream with no log: there are no declared columns to publish. Without
-        # `streamcast_ts`, which no frame carries — see `_log.declared`.
-        self._shape = (
-            None if self._declared is None else _schema.from_arrow(self._declared)
-        )
         # Whether `send` fills `streamcast_ts`. Decided once, per log: a log
         # created before the column existed, or one a caller opened and passed
         # in, may not have it, and its shape is not this library's to change.
@@ -2560,7 +2580,7 @@ class StreamHandle:
             # naming a column this stream does not have is a refusal at
             # subscribe rather than a subscription that never delivers.
             _filter.validate(where, self._columns)
-            predicate = _filter.compile_where(_filter.prepare(where, self._declared))
+            predicate = _filter.compile_where(_filter.prepare(where, self._parsed))
 
         # `(log, start)` rather than `start`, so the handle a replay needs
         # travels with the decision that it is needed. The alternative is

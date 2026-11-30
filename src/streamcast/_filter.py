@@ -35,9 +35,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import msgspec
-import pyarrow as pa
 
 from streamcast._codec import decode_value
+from streamcast._columns import Binary, Columns, List, Map, Struct
 from streamcast._errors import ProtocolError
 
 if TYPE_CHECKING:
@@ -48,6 +48,10 @@ if TYPE_CHECKING:
     Predicate = Callable[[Row], bool]
 
 _SCALARS = (str, int, float, bool, bytes, type(None))
+
+# What a refusal calls a nested column: JSON Schema's spelling of each is an
+# `object` or an `array`, which would not say which of the three it is.
+_NESTED: dict[type, str] = {Struct: "struct", List: "list", Map: "map"}
 
 _MATCH_ALL: Predicate = lambda _row: True  # noqa: E731
 """No terms is no restriction, which keeps `where={}` from meaning `where` at all."""
@@ -143,10 +147,12 @@ def validate(where: Where, columns: tuple[str, ...] | None) -> None:
             raise ProtocolError(msg)
 
 
-def prepare(where: Where, schema: pa.Schema | None) -> dict[str, object]:
+def prepare(where: Where, columns: Columns | None) -> dict[str, object]:
     """`where` with each value in the form the column's rows hold. Raises `ProtocolError`.
 
-    Run after `validate`, for a stream whose columns are typed.
+    Run after `validate`, for a stream whose columns are typed. `columns` is
+    `_columns.parse` of the JSON the greeting carries, which is what a client
+    compiles its codec from too, so a filter value is decoded as a row is.
 
     - **A binary column** is compared as bytes, because that is what a live row
       and a replayed one both carry. The filter arrives as JSON, so its value
@@ -156,31 +162,26 @@ def prepare(where: Where, schema: pa.Schema | None) -> dict[str, object]:
       whole nested values per row, which is not a filter anyone means, and a
       list value here already means membership.
     """
-    if schema is None:
+    if columns is None:
         return dict(where)
 
     out: dict[str, object] = {}
     for name, value in where.items():
-        index = schema.get_field_index(name)
-        field = schema.field(index) if index >= 0 else None
+        field = columns.get(name)
         kind = None if field is None else field.type
-        if kind is not None and (
-            pa.types.is_struct(kind) or pa.types.is_list(kind) or pa.types.is_map(kind)
-        ):
+        if isinstance(kind, (Struct, List, Map)):
             msg = (
-                f"where names column {name!r}, which is {kind}; a filter compares "
-                f"scalar and binary columns only"
+                f"where names column {name!r}, which is {_NESTED[type(kind)]}; a "
+                f"filter compares scalar and binary columns only"
             )
             raise ProtocolError(msg)
 
-        if field is not None and (
-            pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind)
-        ):
+        if isinstance(kind, Binary):
             try:
                 if isinstance(value, (list, tuple)):
-                    value = [decode_value(field, item) for item in value]
+                    value = [decode_value(name, kind, item) for item in value]
                 else:
-                    value = decode_value(field, value)
+                    value = decode_value(name, kind, value)
             except ValueError as exc:
                 raise ProtocolError(str(exc)) from exc
 

@@ -44,7 +44,8 @@ from __future__ import annotations
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Final
 
-from streamcast import _filter, _metadata, _snapshot
+from streamcast import _filter, _metadata, _schema, _snapshot
+from streamcast._columns import parse
 from streamcast._errors import NotReplayable, StreamcastError
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
 from streamcast._protocol import EARLIEST
@@ -368,8 +369,10 @@ def _predicate(where: Where | None, snap: _snapshot.Snapshot) -> Predicate:
     if not where:
         return _filter.compile_where({})
 
-    schema = _metadata.shape(snap.metadata.live_log)
-    return _filter.compile_where(_filter.prepare(where, schema))
+    # Read through the greeting's JSON spelling of that shape, as the server
+    # reads its own (`StreamHandle.__init__`), so both decode a value alike.
+    shape = _schema.from_arrow(_metadata.shape(snap.metadata.live_log))
+    return _filter.compile_where(_filter.prepare(where, parse(shape)))
 
 
 async def _refusing(read: Awaitable[Any]) -> Any:

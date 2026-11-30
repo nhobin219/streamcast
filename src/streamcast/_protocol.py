@@ -52,7 +52,6 @@ from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 import msgspec
 
 from streamcast import _filter
-from streamcast._dedupe import check_publisher_id
 from streamcast._errors import CommitFailed, ProtocolError, Rejected, SequenceGap
 
 if TYPE_CHECKING:
@@ -99,6 +98,28 @@ default and nothing is ever assigned 0 — so it is a value the offset space
 already reserves, and it orders correctly against every real offset. A
 negative offset is refused rather than being given a second meaning.
 """
+
+
+MAX_PUBLISHER_ID_BYTES: Final = 128
+"""The longest publisher id, in bytes of UTF-8. It goes in a URL and in
+every commit's upsert, so it is a name, not a payload.
+
+Here, with the URL that carries it, rather than beside the broker's marks:
+a publisher checks its own id before it connects, and the rule is the wire's,
+so it has one home both ends import."""
+
+
+def check_publisher_id(publisher: str) -> str:
+    """`publisher`, or `ValueError` saying why it cannot name a sequence."""
+    size = len(publisher.encode())
+    if not 1 <= size <= MAX_PUBLISHER_ID_BYTES:
+        msg = (
+            f"a publisher id is 1 to {MAX_PUBLISHER_ID_BYTES} bytes of UTF-8; "
+            f"got {size}"
+        )
+        raise ValueError(msg)
+
+    return publisher
 
 
 class Publish:
@@ -786,6 +807,7 @@ def subscribe_path(name: str, offset: int | None) -> str:
 __all__ = [
     "CLOSE_REASON_LIMIT",
     "EARLIEST",
+    "MAX_PUBLISHER_ID_BYTES",
     "VERSION",
     "PUBLISH",
     "PublisherMark",
@@ -799,6 +821,7 @@ __all__ = [
     "parse_publish_reply",
     "Greeting",
     "Publish",
+    "check_publisher_id",
     "decode",
     "encode",
     "encode_projected",

@@ -310,7 +310,8 @@ a sentence the change does not need.
 
 ```
 src/streamcast/
-    _protocol.py    the wire: frames, greeting, refusal codec, subscribe URLs
+    _protocol.py    the wire: frames, greeting, refusal codec, subscribe and publish
+                    URLs, and the publisher id they carry
     _errors.py      the refusal vocabulary and the close codes that carry it
     _stream.py      StreamHandle — offsets, fan-out, the subscribe partition
     _writer.py      the durable append on a writer thread per stream, and group commit
@@ -331,6 +332,8 @@ src/streamcast/
     _remote.py      shipping a consumer's cursor to S3, for recovery on another box
     _publish.py     publish, Publication — the producer end, over a socket
     _schema.py      JSON Schema <-> Arrow, the layer that keeps pyarrow out of sight
+    _columns.py     JSON Schema read as plain columns, no pyarrow: what the codec
+                    and the filter compile from, at either end of the wire
     _codec.py       what JSON needs done to binary and map values, in and out
     _maintain.py    the maintainer: five role subprocesses, and the supervisor of each
     _replicate.py   the litestream sidecar: flock-guarded, never two on one db

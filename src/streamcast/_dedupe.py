@@ -87,23 +87,6 @@ _UPSERT: Final = (
     "streamcast_last_offset = excluded.streamcast_last_offset"
 )
 
-MAX_PUBLISHER_ID_BYTES: Final = 128
-"""The longest publisher id, in bytes of UTF-8. It goes in a URL and in
-every commit's upsert, so it is a name, not a payload."""
-
-
-def check_publisher_id(publisher: str) -> str:
-    """`publisher`, or `ValueError` saying why it cannot name a sequence."""
-    size = len(publisher.encode())
-    if not 1 <= size <= MAX_PUBLISHER_ID_BYTES:
-        msg = (
-            f"a publisher id is 1 to {MAX_PUBLISHER_ID_BYTES} bytes of UTF-8; "
-            f"got {size}"
-        )
-        raise ValueError(msg)
-
-    return publisher
-
 
 @dataclass(slots=True)
 class Entry:
@@ -335,12 +318,10 @@ def unstash(path: Path, log: str) -> list[tuple[str, int, int]] | None:
 
 
 __all__ = [
-    "MAX_PUBLISHER_ID_BYTES",
     "TABLE",
     "Entry",
     "Publishers",
     "carried",
-    "check_publisher_id",
     "read_all",
     "stash",
     "unstash",
