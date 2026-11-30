@@ -21,6 +21,7 @@ import websockets
 import streamcast
 from streamcast import _log, _metadata, _schema
 from streamcast._codec import compile_codec
+from streamcast._columns import parse
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -199,7 +200,13 @@ class TestAMapIsAnObject:
 def test_a_map_nested_in_a_list_is_checked_too():
 
     codec = compile_codec(
-        pa.schema([pa.field("groups", pa.list_(pa.map_(pa.string(), pa.string())))])
+        parse(
+            _schema.from_arrow(
+                pa.schema(
+                    [pa.field("groups", pa.list_(pa.map_(pa.string(), pa.string())))]
+                )
+            )
+        )
     )
     assert codec.check is not None
     codec.check({"groups": [{"a": "b"}, None]})
@@ -221,7 +228,7 @@ def test_every_unrolled_arity_converts_every_column(count, encoding):
         [pa.field("x", pa.int64())]
         + [pa.field(f"b{i}", pa.binary(), metadata=meta) for i in range(count)]
     )
-    codec = compile_codec(schema)
+    codec = compile_codec(parse(_schema.from_arrow(schema)))
     stored = {"x": 1, **{f"b{i}": bytes([i, 255]) for i in range(count)}}
     text = {
         f"b{i}": (

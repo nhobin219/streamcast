@@ -783,7 +783,10 @@ shows. `base64` is JSON Schema's convention, and a third smaller. The choice
 is per column, and it is kept in the Arrow field's metadata
 (`streamcast.encoding`), which litelink preserves at every depth, so a
 reopened log still knows it. `_codec` does the converting, compiled once per
-stream, and a stream of scalars pays nothing:
+stream, and a stream of scalars pays nothing. Both ends compile it from the
+greeting's `schema`, read by `_columns.parse` with no pyarrow: the broker from
+its own spelling of its log's shape, and a client from the greeting that
+carries exactly that, so the two cannot convert a column differently.
 
 - **Out:** msgspec writes bytes as base64 by itself. A `base16` column is
   converted to hex before the frame is encoded, on the live path and on replay

@@ -8,7 +8,7 @@ frame stops matching the live one it repeats (invariant 10).
 - **Binary, inbound.** A publisher over the socket can only send text, and
   litelink refuses a `str` for a binary column. So every binary value, at any
   depth, is decoded with its column's encoding — `base16` or `base64`, see
-  `_schema.ENCODINGS` — before the row is validated or stored. The client does
+  `_columns.ENCODINGS` — before the row is validated or stored. The client does
   the same to what it receives, so a consumer gets `bytes` whether a row came
   off the socket or out of the published tables by catch-up.
 - **Binary, outbound.** msgspec writes `bytes` as base64 by itself, so only a
@@ -22,6 +22,11 @@ frame stops matching the live one it repeats (invariant 10).
 **Compiled once per schema, and absent when there is nothing to do.** Each of
 the three is None unless the schema has a column that needs it, so a stream of
 scalars pays for none of this on the hot path.
+
+**Compiled from `_columns.Columns`, never from Arrow**, so a client needs no
+pyarrow to build it. Both ends compile from `_columns.parse` of the same JSON
+— the broker of `_schema.from_arrow` of its log, a client of the greeting,
+which carries exactly that — so they cannot convert a column differently.
 """
 
 from __future__ import annotations
@@ -31,9 +36,7 @@ import binascii
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import pyarrow as pa
-
-from streamcast import _schema
+from streamcast._columns import Binary, Columns, Field, List, Map, Struct, Type, parse
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -61,9 +64,9 @@ NONE = Codec(None, None, None)
 """What a stream of scalars, or one with no schema, gets."""
 
 
-def compile_codec(schema: pa.Schema | None) -> Codec:
-    """The conversions `schema`'s columns need, each None if none do."""
-    if schema is None:
+def compile_codec(columns: Columns | None) -> Codec:
+    """The conversions `columns` need, each None if none do."""
+    if columns is None:
         return NONE
 
     # **Top-level binary columns are special-cased**, because they are the
@@ -75,13 +78,15 @@ def compile_codec(schema: pa.Schema | None) -> Codec:
     # version. msgspec has no hex option for bytes (only `uuid_format`), and
     # `enc_hook` never fires for a type it already knows, so this is the floor
     # until msgspec grows one: msgspec/msgspec#964 asks for `bytes_format`.
-    leaves = [f for f in schema if _is_binary(f.type)]
-    hexed = tuple(f.name for f in leaves if _schema.encoding(f) == "base16")
-    decoders = tuple((f.name, _decoder(_schema.encoding(f), f.name)) for f in leaves)
-    branches = [f for f in schema if not _is_binary(f.type)]
+    leaves = [(f.name, f.type) for f in columns.fields if isinstance(f.type, Binary)]
+    hexed = tuple(name for name, kind in leaves if kind.encoding == "base16")
+    decoders = tuple((name, _decoder(kind.encoding, name)) for name, kind in leaves)
+    branches = [f for f in columns.fields if not isinstance(f.type, Binary)]
     out_nested = {f.name: fn for f in branches if (fn := _out(f)) is not None}
     in_nested = {f.name: fn for f in branches if (fn := _in(f, f.name)) is not None}
-    checks = {f.name: fn for f in schema if (fn := _check(f, f.name)) is not None}
+    checks = {
+        f.name: fn for f in columns.fields if (fn := _check(f, f.name)) is not None
+    }
 
     return Codec(
         inbound=(
@@ -249,33 +254,31 @@ def _row_check(fns: dict[str, Check]) -> Callable[[Mapping[str, object]], None]:
 # -- per type, recursively ------------------------------------------------------
 
 
-def _children(kind: pa.DataType) -> list[tuple[str, pa.Field]]:
+def _children(kind: Type) -> list[tuple[str, Field]]:
     """`(path suffix, field)` for a nested type's children; empty for a leaf."""
-    if pa.types.is_struct(kind):
-        return [
-            (f".{kind.field(i).name}", kind.field(i)) for i in range(kind.num_fields)
-        ]
+    if isinstance(kind, Struct):
+        return [(f".{child.name}", child) for child in kind.fields]
 
-    if pa.types.is_map(kind):
-        return [("[…]", kind.item_field)]
+    if isinstance(kind, Map):
+        return [("[…]", kind.value)]
 
-    if pa.types.is_list(kind):
-        return [("[]", kind.value_field)]
+    if isinstance(kind, List):
+        return [("[]", kind.item)]
 
     return []
 
 
-def _is_binary(kind: pa.DataType) -> bool:
-    return pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind)
-
-
-def _nested(kind: pa.DataType, fns: list[Convert | None]) -> Convert | None:
+def _nested(kind: Type, fns: list[Convert | None]) -> Convert | None:
     """Lift child conversions over a struct, map or list value; None if none."""
     if not any(fns):
         return None
 
-    if pa.types.is_struct(kind):
-        by_name = {kind.field(i).name: fn for i, fn in enumerate(fns) if fn is not None}
+    if isinstance(kind, Struct):
+        by_name = {
+            child.name: fn
+            for child, fn in zip(kind.fields, fns, strict=True)
+            if fn is not None
+        }
 
         def struct(value: object) -> object:
             if not isinstance(value, dict):
@@ -294,7 +297,7 @@ def _nested(kind: pa.DataType, fns: list[Convert | None]) -> Convert | None:
 
     fn = only
 
-    if pa.types.is_map(kind):
+    if isinstance(kind, Map):
 
         def mapping(value: object) -> object:
             if not isinstance(value, dict):
@@ -313,29 +316,29 @@ def _nested(kind: pa.DataType, fns: list[Convert | None]) -> Convert | None:
     return sequence
 
 
-def _in(field: pa.Field, path: str) -> Convert | None:
+def _in(field: Field, path: str) -> Convert | None:
     kind = field.type
-    if _is_binary(kind):
-        return _decoder(_schema.encoding(field), path)
+    if isinstance(kind, Binary):
+        return _decoder(kind.encoding, path)
 
     children = _children(kind)
     return _nested(kind, [_in(child, path + suffix) for suffix, child in children])
 
 
-def _out(field: pa.Field) -> Convert | None:
+def _out(field: Field) -> Convert | None:
     kind = field.type
-    if _is_binary(kind):
-        return _to_hex if _schema.encoding(field) == "base16" else None
+    if isinstance(kind, Binary):
+        return _to_hex if kind.encoding == "base16" else None
 
     return _nested(kind, [_out(child) for _, child in _children(kind)])
 
 
-def _check(field: pa.Field, path: str) -> Check | None:
+def _check(field: Field, path: str) -> Check | None:
     """A map must arrive as a dict; nested values are checked the same way."""
     kind = field.type
     inner = [_check(child, path + suffix) for suffix, child in _children(kind)]
     lifted = _nested_check(kind, inner)
-    if not pa.types.is_map(kind):
+    if not isinstance(kind, Map):
         return lifted
 
     def check(value: object) -> None:
@@ -356,12 +359,16 @@ def _check(field: pa.Field, path: str) -> Check | None:
     return check
 
 
-def _nested_check(kind: pa.DataType, fns: list[Check | None]) -> Check | None:
+def _nested_check(kind: Type, fns: list[Check | None]) -> Check | None:
     if not any(fns):
         return None
 
-    if pa.types.is_struct(kind):
-        by_name = {kind.field(i).name: fn for i, fn in enumerate(fns) if fn is not None}
+    if isinstance(kind, Struct):
+        by_name = {
+            child.name: fn
+            for child, fn in zip(kind.fields, fns, strict=True)
+            if fn is not None
+        }
 
         def struct(value: object) -> None:
             if isinstance(value, dict):
@@ -376,7 +383,7 @@ def _nested_check(kind: pa.DataType, fns: list[Check | None]) -> Check | None:
 
     fn = only
 
-    if pa.types.is_map(kind):
+    if isinstance(kind, Map):
 
         def mapping(value: object) -> None:
             if isinstance(value, dict):
@@ -443,14 +450,17 @@ def from_greeting(schema: Mapping[str, object] | None) -> Codec:
         return NONE
 
     try:
-        return compile_codec(_schema.to_arrow(schema))
+        return compile_codec(parse(schema))
     except TypeError:
         return NONE
 
 
-def decode_value(field: pa.Field, value: object) -> object:
-    """One binary value from text, for a `where=` term. Raises `ValueError`."""
-    return _decoder(_schema.encoding(field), field.name)(value)
+def decode_value(name: str, binary: Binary, value: object) -> object:
+    """One value of binary column `name` from text, for a `where=` term.
+
+    Raises `ValueError`.
+    """
+    return _decoder(binary.encoding, name)(value)
 
 
 __all__ = ["NONE", "Codec", "compile_codec", "decode_value", "from_greeting"]

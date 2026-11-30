@@ -59,12 +59,12 @@ from websockets.protocol import State
 
 from streamcast._client import _refusal
 from streamcast._codec import from_greeting
-from streamcast._dedupe import check_publisher_id
 from streamcast._errors import ExactlyOnceUnavailable, ProtocolError
 from streamcast._limits import MAX_IN_FLIGHT
 from streamcast._metrics import PUBLISH_LAG
 from streamcast._protocol import (
     Greeting,
+    check_publisher_id,
     encode_publish,
     encode_publish_seq,
     parse_greeting,

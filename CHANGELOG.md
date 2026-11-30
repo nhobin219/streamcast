@@ -7,6 +7,18 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Changed
+
+- The codec and the `where=` filter compile from a pure-Python reading of the
+  stream's JSON Schema (`_columns`) rather than from Arrow, at both ends: the
+  broker reads its own greeting's `schema`, as a client does. This is the first
+  step towards a client install without pyarrow (#270). Frames, the greeting
+  and every schema refusal are unchanged. A `where=` on a struct, list or map
+  column is still refused, and the reason now names the kind (`which is map`)
+  rather than Arrow's full type.
+
 ## 0.30.1 — 2026-11-27
 
 ### Fixed

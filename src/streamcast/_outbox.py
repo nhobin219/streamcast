@@ -92,7 +92,6 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 from websockets.exceptions import ConnectionClosed
 
-from streamcast._dedupe import check_publisher_id
 from streamcast._errors import (
     AcknowledgedRowsLost,
     CommitFailed,
@@ -101,7 +100,7 @@ from streamcast._errors import (
     StreamMismatch,
 )
 from streamcast._limits import BACKOFF, MAX_IN_FLIGHT, POLL_EVERY, SEND_BATCH
-from streamcast._protocol import stream_name
+from streamcast._protocol import check_publisher_id, stream_name
 from streamcast._publish import Publication, publish
 from streamcast._store import (
     _transient_connection_error,
