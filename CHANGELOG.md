@@ -60,6 +60,11 @@ there was nothing to have changed from. Everything above it is ordinary.
   stops, as a refused subscribe does. Frames, the greeting and the refusal are
   unchanged.
 
+- A subscriber that leaves mid-replay has its open page's scan closed as its
+  connection ends. Closing the replay did not close the generator under the
+  row the broker had pulled to check the log's floor, so the scan waited for
+  that generator to be finalized, some loop turns later.
+
 - A bounded broker refused a too-distant subscribe by counting the rows it
   would replay with a query whose answer litelink cast to a caller's column
   named `n`. On a stream with a boolean `n`, every count read as 1, so a

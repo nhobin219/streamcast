@@ -642,7 +642,10 @@ class TestAServedReplay:
         so the replay is suspended inside a page.
 
         Falsified by dropping the `aclosing` around the page in `_paged`: the
-        open page's scan was never closed.
+        open page's scan was never closed. And by dropping it around the rest
+        of the replay in `_stream._prepend`: the scan was closed only once the
+        abandoned generator was finalized, after the subscriber had gone,
+        which CI's runners lost the race to.
         """
         monkeypatch.setattr(_log, "REPLAY_PAGE_BYTES", 150)
         opened: list[Any] = []
@@ -666,6 +669,9 @@ class TestAServedReplay:
                 await stream.serve_subscriber(peer, 1)
 
             assert stream.subscribers == 0
+            # Before anything else yields to the loop: closed by the
+            # subscriber's own end, not later by the generator's finalizer.
+            assert closed == opened
         finally:
             await stream.aclose()
 

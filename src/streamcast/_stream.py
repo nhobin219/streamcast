@@ -3162,10 +3162,20 @@ async def _empty() -> AsyncGenerator[tuple[int, bytes], None]:
 async def _prepend(
     first: tuple[int, bytes], rest: AsyncGenerator[tuple[int, bytes], None]
 ) -> AsyncGenerator[tuple[int, bytes], None]:
-    """Put back the row `_replay_from` pulled to inspect it."""
+    """Put back the row `_replay_from` pulled to inspect it.
+
+    **Closes `rest` when it is closed itself.** `serve_subscriber` releases a
+    replay's scan by closing what this returns, and closing a generator does
+    not close the one it was iterating: without `aclosing`, the page a
+    subscriber left in stays open until the abandoned generator is
+    finalized, some loop turns after the subscriber has gone. A `_prepend`
+    closed before its first item is asked for never runs this body, so its
+    `rest` is still left to the finalizer.
+    """
     yield first
-    async for item in rest:
-        yield item
+    async with contextlib.aclosing(rest):
+        async for item in rest:
+            yield item
 
 
 __all__ = ["MAX_REPLAY", "StreamHandle"]
