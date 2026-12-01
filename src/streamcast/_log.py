@@ -43,8 +43,10 @@ the premise disappears.
 
 from __future__ import annotations
 
+from contextlib import aclosing
+from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import pyarrow as pa
 
@@ -55,6 +57,8 @@ import pyarrow as pa
 from litelink import OFFSET as COLUMN
 
 from streamcast import _schema
+from streamcast._errors import NotReplayable
+from streamcast._limits import REPLAY_PAGE_BYTES
 from streamcast._protocol import encode_projected as _encode_projected
 from streamcast._tasks import reader as scan_reader
 from streamcast._tasks import thread
@@ -82,6 +86,7 @@ class Readable(Protocol):
         self,
         *,
         columns: Sequence[str] | None = None,
+        where: str | None = None,
         start_offset: int | None = None,
         end_offset: int | None = None,
         published: bool = True,
@@ -234,6 +239,83 @@ def stamped(log: LogHandle) -> bool:
     return STAMP in system(log.schema).names
 
 
+CONVERT_ROWS: Final = 4_096
+"""Rows of one Arrow batch turned into dicts at a time, by `rows`.
+
+Small enough that a slice of narrow rows is a few MiB of Python objects, and
+large enough that the call into Arrow is still amortised: per row, converting
+4,096 at a time is within noise of converting the whole batch. A slice of wide
+rows is held to the page that holds them, which `replay` sizes in bytes.
+"""
+
+
+SPREAD: Final = 8
+"""How many times wider in offsets than an unfiltered one a filtered replay
+page may be; see `_sized`."""
+
+
+class Measured:
+    """`table` as `rows` reads it, counting the Arrow it hands back.
+
+    What sizes the next page: the one just read, measured as it streamed,
+    rather than anything the table says about itself. A data file's size in
+    the manifest is compressed Parquet, which can be a hundredth of the
+    Arrow it decodes to, and a page sized from it would overshoot by that.
+    """
+
+    __slots__ = ("_reader", "_table", "nbytes", "rows")
+
+    def __init__(self, table: Readable) -> None:
+        self._table = table
+        self._reader: BatchReader | None = None
+        self.nbytes = 0
+        self.rows = 0
+
+    @property
+    def schema(self) -> pa.Schema:
+        return self._table.schema
+
+    def scan(self, **kwargs: Any) -> Measured:
+        self._reader = self._table.scan(**kwargs)
+        return self
+
+    def read_next_batch(self) -> pa.RecordBatch:
+        assert self._reader is not None
+        batch = self._reader.read_next_batch()
+        self.nbytes += batch.nbytes
+        self.rows += batch.num_rows
+        return batch
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+
+
+def span(
+    width: float | None, page_bytes: int | None, page_rows: int | None
+) -> int | None:
+    """Offsets the next page asks for, or None for the rest of the range.
+
+    `width` is Arrow bytes per row on the last page that held rows, or None
+    before one has. Rows are counted, not offsets, because offsets are unique
+    and a fence makes them sparser than rows: a page of N offsets holds at
+    most N rows, so N = budget / width keeps it within the budget however
+    many of them a fence leaves empty. At least one, whatever the width, so a
+    row wider than the budget is read alone rather than never.
+    """
+    spans = []
+    if page_bytes is not None:
+        # **The first page is one offset**, because nothing is known yet that
+        # bounds a row's width: one row is the only page that cannot be over
+        # budget by more than the row itself.
+        spans.append(1 if width is None else max(1, int(page_bytes // max(width, 1))))
+
+    if page_rows is not None:
+        spans.append(page_rows)
+
+    return min(spans) if spans else None
+
+
 def _next_batch(reader: BatchReader) -> pa.RecordBatch | None:
     """One batch, or None at the end.
 
@@ -249,7 +331,12 @@ def _next_batch(reader: BatchReader) -> pa.RecordBatch | None:
 
 
 async def rows(
-    log: Readable, start: int, stop: int, *, published: bool = False
+    log: Readable,
+    start: int,
+    stop: int,
+    *,
+    published: bool = False,
+    where: str | None = None,
 ) -> AsyncGenerator[tuple[int, int | None, dict[str, object]], None]:
     """`(offset, ts, row)` for `[start, stop)`, oldest first.
 
@@ -272,6 +359,15 @@ async def rows(
     check the first offset against what was asked for — see `_stream`, where a
     replay that starts above the request is a refusal rather than a short
     serve.
+
+    **One scan, read whole.** This bounds nothing by itself: DuckDB sorts the
+    range and hands it back as one batch of up to a million rows, so its
+    memory is the range's. A caller that needs a bound pages over it, one
+    offset range to a call, as `replay` and `_snapshot` do. What this does
+    bound is the Python side: a batch becomes dicts `CONVERT_ROWS` at a time.
+
+    `where` is SQL ANDed into the scan, for a caller that has a filter the
+    query layer can apply; see `pushdown`.
     """
     declared = columns(log)
     stamped = STAMP in log.schema.names
@@ -290,6 +386,7 @@ async def rows(
     async with scan_reader(
         log.scan,
         columns=names,
+        where=where,
         start_offset=start,
         end_offset=stop,
         published=published,
@@ -324,10 +421,18 @@ async def rows(
             # duplicate key rather than letting the last one win silently;
             # streamcast only ever stores a map it received as a dict, so a
             # duplicate means a log written by something else.
-            for message in batch.to_pylist(maps_as_pydicts="strict"):
-                offset = message.pop(COLUMN)
-                ts = message.pop(STAMP) if stamped else None
-                yield offset, ts, message
+            #
+            # **A slice at a time.** A dict weighs several times the Arrow row
+            # it came from — ten times for a narrow row — so converting a
+            # whole batch held all of it at once: measured at 0.4 GiB above
+            # idle for a 100,000-row batch of 1 KB rows. Each slice's list is
+            # released before the next is built, and a slice is zero-copy.
+            for at in range(0, batch.num_rows, CONVERT_ROWS):
+                piece = batch.slice(at, CONVERT_ROWS)
+                for message in piece.to_pylist(maps_as_pydicts="strict"):
+                    offset = message.pop(COLUMN)
+                    ts = message.pop(STAMP) if stamped else None
+                    yield offset, ts, message
 
 
 def rows_from(log: LogHandle, offset: int, *, published: bool = False) -> int:
@@ -391,25 +496,254 @@ def lowest(log: LogHandle) -> int | None:
     return min(lows) if lows else None
 
 
+def pushdown(where: Mapping[str, object], schema: pa.Schema) -> str | None:
+    """The part of a prepared `where=` the scan can apply, as SQL, or None.
+
+    **A pre-filter, never the filter.** The compiled predicate (`_filter`) still
+    decides every row a replay sends, so this may let through rows the
+    predicate refuses and must never drop one it accepts. That rules out every
+    term whose SQL equality could differ from Python's `==` on the stored
+    value, and those terms are left to the predicate alone:
+
+    - a string column compared with a `str`, an integer column with an `int`
+      its type can hold, and a boolean column with a `bool`. Python's `1 ==
+      True` and `1 == 1.0` hold where SQL compares other types or refuses, so a
+      `bool` on an integer column, a number on a boolean column and any float
+      are not pushed;
+    - `None`, because SQL `= NULL` matches nothing where Python's matches a
+      null row;
+    - binary, temporal and nested columns, whose stored and filter forms differ.
+
+    A membership term is pushed only when every member is. A value the scan
+    cannot carry as a literal — a NUL, or text that is not UTF-8 — is not
+    pushed either, so building the SQL never raises.
+
+    What it buys is the rows the scan never hands back: a replay of 100,000
+    rows of ~8 KB matching 2,000 of them measured 2.2 s with the filter applied
+    in Python alone, and 0.8 s with it pushed into paged scans.
+    """
+    clauses = []
+    for name, value in where.items():
+        if name not in schema.names:
+            continue
+
+        kind = schema.field(name).type
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        literals = [_literal(kind, item) for item in values]
+        if not literals or any(literal is None for literal in literals):
+            continue
+
+        column = '"' + name.replace('"', '""') + '"'
+        if len(literals) == 1:
+            clauses.append(f"{column} = {literals[0]}")
+        else:
+            clauses.append(f"{column} IN ({', '.join(map(str, literals))})")
+
+    return " AND ".join(clauses) if clauses else None
+
+
+def _literal(kind: pa.DataType, value: object) -> str | None:
+    """`value` as a SQL literal SQL compares as Python does, or None."""
+    if pa.types.is_boolean(kind):
+        if not isinstance(value, bool):
+            return None
+
+        return "true" if value else "false"
+
+    if pa.types.is_integer(kind):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+
+        # Out of the column's range is a value no row holds; pushed, DuckDB
+        # would refuse the cast rather than match nothing.
+        try:
+            pa.scalar(value, type=kind)
+        except (OverflowError, pa.ArrowInvalid):
+            return None
+
+        return str(value)
+
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        if not isinstance(value, str) or "\x00" in value:
+            return None
+
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+
+        return "'" + value.replace("'", "''") + "'"
+
+    return None
+
+
+def _next_offset(
+    log: LogHandle, start: int, stop: int, where: str | None, published: bool
+) -> int | None:
+    """The lowest offset in `[start, stop)` the scan would return, or None.
+
+    The offset column itself rather than `min(...) AS <alias>`: litelink casts
+    a result column to the log's column of the same name, so an alias that is
+    one of the caller's columns — `n`, say — is cast to its type, and a NULL
+    minimum refused by a non-nullable one.
+    """
+    clause = "" if where is None else f" AND ({where})"
+    query = (
+        f'SELECT "{COLUMN}" FROM log '
+        f'WHERE "{COLUMN}" >= {int(start)} AND "{COLUMN}" < {int(stop)}{clause} '
+        f'ORDER BY "{COLUMN}" LIMIT 1'
+    )
+    found = log.sql(query, published=published).read_all()[COLUMN]
+
+    return int(found[0].as_py()) if len(found) else None
+
+
+async def _still_holds(log: LogHandle, low: int, stop: int, published: bool) -> None:
+    """Refuse `evicted` unless the log still serves everything from `low`.
+
+    Called after a read that returned nothing at `low` itself, once the first
+    row has been read. **One scan was one snapshot; pages are not.** A row
+    missing from a page is either an offset never issued — a restore's fence,
+    or a filter's miss — or a row eviction (or retention, for a replay that
+    reads the published table) took away between two pages. The second is a
+    hole in the middle of what the subscriber was sent, the one failure
+    invariant 1 forbids, and it is told from the first by the log's floor:
+    either moves only upward and takes a prefix, so a floor at or below `low`
+    read AFTER the page means the page's snapshot held every row from `low` up.
+    Read after rather than before for that reason.
+
+    A floor above `low` may be a false alarm — eviction that passed `low`
+    after the page was read — and is refused anyway. The subscriber has a
+    contiguous prefix and a 4416 naming where it ends; a refusal it did not
+    need costs a reconnect, and a hole would cost the rows. Measured at 1.5 ms a check on a 120,000-row log.
+    """
+    floor = await thread(partial(earliest, log, published=published))
+    if floor is None or floor > low:
+        raise NotReplayable(
+            "evicted", offset=low, earliest=stop if floor is None else floor
+        )
+
+
+async def _paged(
+    log: LogHandle,
+    start: int,
+    stop: int,
+    *,
+    where: str | None,
+    published: bool,
+    page_bytes: int,
+) -> AsyncGenerator[tuple[int, int | None, dict[str, object]], None]:
+    """`rows` over `[start, stop)`, a page of at most `page_bytes` to a scan.
+
+    **Why pages, and not one scan.** litelink's scan sorts the range in DuckDB
+    and hands it back as one Arrow batch of up to a million rows, so one scan
+    of a whole replay held it whole, sorted and converted: measured at 0.4 GiB
+    above idle for 100,000 rows of 1 KB and 2.0 GiB for 8 KB. A page bounds
+    all three to its own rows, and the scan, its Arrow and its dicts are
+    released before the next is read. Pages are sized from the last, as a
+    catch-up's are (`span`), so a page holds about `page_bytes` of Arrow
+    whatever the row width.
+
+    **The first page is unfiltered and one offset wide.** `replay` yields the
+    first row whatever `where` says, because `_stream._replay_from` measures
+    the log's floor with it, so `where` is pushed down only once a row has
+    been read; and one offset is the only page whose size is known before a
+    row has been measured.
+
+    **An empty page is a fence or a filter's miss, not the end**, so the next
+    row is found with one query rather than walked to: a restore fences 2**40
+    offsets without a WAL replica. Once a row has been read, every read that
+    did not return a row at its own low is followed by `_still_holds`.
+    """
+    low: int | None = start
+    size: int | None = None
+    read = False
+    while low is not None and low < stop:
+        top = min(low + (size or 1), stop)
+        page = Measured(log)
+        first: int | None = None
+        clause = where if read else None
+        async with aclosing(
+            rows(page, low, top, published=published, where=clause)
+        ) as got:
+            async for item in got:
+                if first is None:
+                    first = item[0]
+
+                yield item
+
+        if page.rows:
+            if read and first != low:
+                await _still_holds(log, low, stop, published)
+
+            read = True
+            size = _sized(page, top - low, page_bytes, filtered=clause is not None)
+            low = top
+            continue
+
+        found = await thread(_next_offset, log, top, stop, clause, published)
+        if read:
+            # After the jump as well as the page, so one check covers both.
+            await _still_holds(log, low, stop, published)
+
+        low = found
+
+
+def _sized(page: Measured, offsets: int, page_bytes: int, *, filtered: bool) -> int:
+    """Offsets the next page asks for, from what this one held.
+
+    Unfiltered, `span`'s rule: `page_bytes` over the Arrow bytes per row, so
+    a fence can only make a page smaller.
+
+    **A filtered page is sized by the offsets it covered**, because the scan
+    returns only the rows that match and DuckDB still decodes every Parquet
+    row group the page touches — the whole column chunk, even for one row of
+    it: measured at 46 ms for one row of a 7,140-row group of 8 KB rows, and
+    47 ms for 1,000. Sized by its matches alone, at an 8 MiB budget, a filter
+    matching 2% of 100,000 rows of 8 KB read about 100 pages of 20 rows and
+    took 7.7 s, against 2.2 s for the single scan it replaced; sized as below,
+    0.8 s at the default budget. So the page widens with the filter's
+    selectivity, at most `SPREAD` times the offsets an unfiltered page of the
+    same rows would cover: a filter that suddenly matches every row is held to
+    `SPREAD` pages' worth in the one page that meets it, rather than to
+    `1 / selectivity` of them.
+    """
+    by_row = span(page.nbytes / page.rows, page_bytes, None) or 1
+    if not filtered:
+        return by_row
+
+    by_offset = max(1, int(page_bytes * offsets // max(page.nbytes, 1)))
+
+    return min(by_offset, SPREAD * by_row)
+
+
 async def replay(
-    log: Readable,
+    log: LogHandle,
     start: int,
     stop: int,
     where: Predicate | None = None,
     outbound: Callable[[Mapping[str, object]], dict[str, object]] | None = None,
     *,
+    terms: Mapping[str, object] | None = None,
     published: bool = False,
+    page_bytes: int | None = None,
 ) -> AsyncGenerator[tuple[int, bytes], None]:
-    """`rows`, encoded — what a subscriber's pump sends.
+    """`rows`, paged and encoded — what a subscriber's pump sends.
 
     Split from `rows` so the CLIENT can reuse the batch reader without an
     encode-then-decode round trip it would only undo: `_snapshot` reads the
     published tables the same way and hands the caller dicts directly, and 1.5 us a row
     through msgspec twice adds up over a catch-up of millions.
 
+    **Paged, so what a replay holds is a page and not its range** — see
+    `_paged`. `page_bytes` is `REPLAY_PAGE_BYTES` unless given.
+
     **`where` is applied before the encode**, so a filtered replay does not
     pay msgspec for rows nobody asked for — 961 ns a row, against 2.11 us to
-    read one, so it is about a third of a selective replay's cost.
+    read one, so it is about a third of a selective replay's cost. `terms` is
+    the same filter as values (`_filter.prepare`), and what of it the scan
+    can apply is pushed into it (`pushdown`), so the rows it refuses are not
+    read into Arrow either. `where` still decides every row.
 
     **The FIRST row is yielded whatever the filter says**, and that is not an
     oversight. `_stream._replay_from` checks it against the offset that was
@@ -419,20 +753,24 @@ async def replay(
     selective filter over an intact log would report itself as evicted. The
     caller drops it if it does not match; see `_prepend`.
     """
+    sql = None if terms is None else pushdown(terms, log.schema)
+    budget = REPLAY_PAGE_BYTES if page_bytes is None else page_bytes
     first = True
-    async for offset, ts, message in rows(log, start, stop, published=published):
-        # `where` reads the stored values and `outbound` converts a copy for
-        # the wire, in that order: a filter on a binary column compares bytes,
-        # exactly as it does against a live row.
-        if first:
-            first = False
-            wire = message if outbound is None else outbound(message)
-            yield offset, _encode_projected(offset, ts, wire)
-            continue
+    paged = _paged(log, start, stop, where=sql, published=published, page_bytes=budget)
+    async with aclosing(paged) as stream:
+        async for offset, ts, message in stream:
+            # `where` reads the stored values and `outbound` converts a copy
+            # for the wire, in that order: a filter on a binary column
+            # compares bytes, exactly as it does against a live row.
+            if first:
+                first = False
+                wire = message if outbound is None else outbound(message)
+                yield offset, _encode_projected(offset, ts, wire)
+                continue
 
-        if where is None or where(message):
-            wire = message if outbound is None else outbound(message)
-            yield offset, _encode_projected(offset, ts, wire)
+            if where is None or where(message):
+                wire = message if outbound is None else outbound(message)
+                yield offset, _encode_projected(offset, ts, wire)
 
 
 __all__ = [
@@ -443,6 +781,7 @@ __all__ = [
     "earliest",
     "is_current",
     "lowest",
+    "pushdown",
     "replay",
     "rows",
     "rows_from",

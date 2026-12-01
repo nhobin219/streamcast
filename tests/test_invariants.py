@@ -160,12 +160,14 @@ def test_a_replay_is_read_in_a_thread():
         and child.value.args[0].id == "_next_batch"
         for child in ast.walk(node)
     ), "each batch read must cross into a cancellation-safe worker thread"
-    assert any(
-        isinstance(child, ast.Call)
-        and isinstance(child.func, ast.Name)
-        and child.func.id == "rows"
-        for child in ast.walk(function(_log, "replay"))
-    ), "replay delegates to rows"
+    # `replay` pages through `_paged`, and each page is one call of `rows`.
+    for caller, callee in (("replay", "_paged"), ("_paged", "rows")):
+        assert any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Name)
+            and child.func.id == callee
+            for child in ast.walk(function(_log, caller))
+        ), f"{caller} delegates to {callee}"
 
 
 def test_the_wire_key_order_comes_from_one_place():

@@ -9,6 +9,37 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## Unreleased
 
+### Fixed
+
+- A broker's replay reads its range in pages of about 16 MiB of Arrow
+  (`REPLAY_PAGE_BYTES`) rather than in one scan, so one subscriber resuming
+  `max_replay` wide rows can no longer take more memory than the broker has
+  (#272). Each page's DuckDB sort, Arrow batch and dicts are released before the
+  next is read, and dicts are built 4,096 rows at a time. A `where=` equality or
+  membership term on a string, integer or boolean column is also pushed into the
+  scan; the compiled filter still decides every row. Measured on one machine,
+  100,000-row replays of a 120,000-row log, peak RSS above idle and elapsed:
+
+  | rows | replay | before | after |
+  |---|---|---|---|
+  | ~1 KB | all | 0.41 GiB, 1.1 s | 0.13 GiB, 1.4 s |
+  | ~1 KB | 2,000 matched | 0.41 GiB, 0.9 s | 0.05 GiB, 0.2 s |
+  | ~8 KB | all | 2.1 GiB, 2.9 s | 0.29 GiB, 5.8 s |
+  | ~8 KB | 2,000 matched | 2.1 GiB, 2.2 s | 0.27 GiB, 0.8 s |
+
+  A wide unfiltered replay takes about twice as long, because DuckDB decodes a
+  whole Parquet row group for each page that reaches into it. With a capped
+  `Storage(duckdb=DuckDBPolicy(memory_limit_mib=128, threads=1,
+  memory_cache=False))` the 8 KB replay holds 0.12 GiB; before, DuckDB refused
+  it as out of memory.
+
+  Pages are separate reads, so eviction or retention can raise the log's floor
+  between two of them. A replay that finds it above the next page's start ends
+  with 4416 `evicted` at the first offset it did not send, rather than serving
+  past the gap: the subscriber holds a contiguous prefix, and its next `recv`
+  raises `NotReplayable` naming where it stops, as a refused subscribe does.
+  Frames, the greeting and the refusal are unchanged.
+
 ### Changed
 
 - The codec and the `where=` filter compile from a pure-Python reading of the

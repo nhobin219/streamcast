@@ -2575,12 +2575,14 @@ class StreamHandle:
         filtered.
         """
         predicate = None
+        terms = None
         if where is not None:
             # Validated and compiled BEFORE anything is sent, so a filter
             # naming a column this stream does not have is a refusal at
             # subscribe rather than a subscription that never delivers.
             _filter.validate(where, self._columns)
-            predicate = _filter.compile_where(_filter.prepare(where, self._parsed))
+            terms = _filter.prepare(where, self._parsed)
+            predicate = _filter.compile_where(terms)
 
         # `(log, start)` rather than `start`, so the handle a replay needs
         # travels with the decision that it is needed. The alternative is
@@ -2615,7 +2617,7 @@ class StreamHandle:
                     raise RuntimeError(msg)
 
                 replaying = (resolved[1], frontier)
-                replay = await self._replay_from(*resolved, frontier, predicate)
+                replay = await self._replay_from(*resolved, frontier, predicate, terms)
 
             await connection.send(
                 greeting(
@@ -2744,8 +2746,12 @@ class StreamHandle:
         start: int,
         frontier: int,
         where: Predicate | None = None,
+        terms: Mapping[str, object] | None = None,
     ) -> AsyncGenerator[tuple[int, bytes], None]:
         """The replay stream, with its first row checked against the request.
+
+        `terms` is `where` as values, for the part of it the scan can apply
+        (`_log.pushdown`); `where` still decides every row.
 
         **Pulled one row early on purpose.** A log whose retention has passed
         the requested offset would otherwise serve from wherever it does
@@ -2765,6 +2771,7 @@ class StreamHandle:
             frontier,
             where,
             self._codec.outbound,
+            terms=terms,
             published=self._replay_published,
         )
         # A log evicted below `start` holds nothing local there, and a local

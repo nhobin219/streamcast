@@ -142,6 +142,31 @@ page is the whole range, one query, and nothing bounds it.
 """
 
 
+REPLAY_PAGE_BYTES: Final = 16 * 2**20
+"""Arrow bytes a broker's replay reads in one query, at most: 16 MiB.
+
+A replay is read in pages of offsets, each one scan, sized from the last
+page's bytes per row (`_log.replay`), so what one replay holds at a time is a
+page — its sort in DuckDB, its Arrow and the dicts made from it — rather than
+its whole range. Measured on 100,000-row replays of a 120,000-row log, peak RSS
+above idle fell from 0.4 GiB to 0.13 GiB with ~1 KB rows and from 2.1 GiB to
+0.3 GiB with ~8 KB rows (docs/SPEC.md §5, "The replay").
+
+**Smaller than a catch-up's `PAGE_BYTES`, because the broker is shared.** A
+catch-up's page is one consumer's memory; a replay's is the broker's, once per
+subscriber replaying at the time, and every publisher's connection rides on
+the broker staying up. The cost is time: DuckDB decodes a whole Parquet row
+group (64 MiB of Arrow by litelink's default) for any page that touches it, so
+a page smaller than a row group decodes it again for each. Measured: an 8 KB
+replay took 5.8 s against 2.9 s; 1 KB, 1.4 s against 1.1 s. The same 8 KB
+replay at 8, 32 and 64 MiB took 9.0, 4.4 and 3.5 s, holding 0.24, 0.38 and
+0.45 GiB above idle: 16 MiB halves the slowdown 8 MiB costs, for a fifth more
+memory, and the larger budgets buy less time for each MiB they add.
+
+Not a setting: a module constant, which a test may patch on `_log`.
+"""
+
+
 def pages(page_bytes: int | None, page_rows: int | None) -> None:
     """Refuse a page budget that is not a positive int or None, at the call."""
     for keyword, value in (("page_bytes", page_bytes), ("page_rows", page_rows)):
@@ -215,6 +240,7 @@ __all__ = [
     "PAGE_BYTES",
     "PAGE_ROWS",
     "POLL_EVERY",
+    "REPLAY_PAGE_BYTES",
     "SEND_BATCH",
     "pages",
 ]
