@@ -112,13 +112,13 @@ class TestOnlyARefusalReadsTheTables:
 def pages(monkeypatch) -> list[tuple[int, int]]:
     """`(rows, Arrow bytes)` of every page `_paged` reads, as it measured them."""
     seen: list[tuple[int, int]] = []
-    close = _snapshot._Measured.close  # noqa: SLF001
+    close = _log.Measured.close
 
     def recording(self):
         seen.append((self.rows, self.nbytes))
         close(self)
 
-    monkeypatch.setattr(_snapshot._Measured, "close", recording)  # noqa: SLF001
+    monkeypatch.setattr(_log.Measured, "close", recording)
     return seen
 
 

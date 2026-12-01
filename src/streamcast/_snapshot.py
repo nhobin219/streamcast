@@ -232,68 +232,6 @@ def _from(start: int | None, piece: _Piece) -> int:
     )
 
 
-class _Measured:
-    """`table` as `_log.rows` reads it, counting the Arrow it hands back.
-
-    What sizes the next page: the one just read, measured as it streamed,
-    rather than anything the table says about itself. A data file's size in
-    the manifest is compressed Parquet, which can be a hundredth of the
-    Arrow it decodes to, and a page sized from it would overshoot by that.
-    """
-
-    __slots__ = ("_reader", "_table", "nbytes", "rows")
-
-    def __init__(self, table: _published.Table) -> None:
-        self._table = table
-        self._reader: _published.Owning | None = None
-        self.nbytes = 0
-        self.rows = 0
-
-    @property
-    def schema(self) -> pa.Schema:
-        return self._table.schema
-
-    def scan(self, **kwargs: Any) -> _Measured:
-        self._reader = self._table.scan(**kwargs)
-        return self
-
-    def read_next_batch(self) -> pa.RecordBatch:
-        assert self._reader is not None
-        batch = self._reader.read_next_batch()
-        self.nbytes += batch.nbytes
-        self.rows += batch.num_rows
-        return batch
-
-    def close(self) -> None:
-        if self._reader is not None:
-            self._reader.close()
-
-
-def _span(
-    width: float | None, page_bytes: int | None, page_rows: int | None
-) -> int | None:
-    """Offsets the next page asks for, or None for the rest of the range.
-
-    `width` is Arrow bytes per row on the last page that held rows, or None
-    before one has. Rows are counted, not offsets, because offsets are unique
-    and a fence makes them sparser than rows: a page of N offsets holds at
-    most N rows, so N = budget / width keeps it within the budget however
-    many of them a fence leaves empty. At least one, whatever the width, so a
-    row wider than the budget is read alone rather than never.
-    """
-    spans = []
-    if page_bytes is not None:
-        # **The first page is one offset**, because nothing is known yet that
-        # bounds a row's width: one row is the only page that cannot be over
-        # budget by more than the row itself.
-        spans.append(1 if width is None else max(1, int(page_bytes // max(width, 1))))
-
-    if page_rows is not None:
-        spans.append(page_rows)
-
-    return min(spans) if spans else None
-
-
 async def _paged(
     table: _published.Table,
     start: int,
@@ -328,9 +266,9 @@ async def _paged(
     stop = min(stop, table.extent[1])
     width: float | None = None
     while low is not None and low < stop:
-        span = _span(width, page_bytes, page_rows)
+        span = _log.span(width, page_bytes, page_rows)
         top = stop if span is None else min(low + span, stop)
-        page = _Measured(table)
+        page = _log.Measured(table)
         async with aclosing(_log.rows(page, low, top)) as rows:
             async for item in rows:
                 yield item

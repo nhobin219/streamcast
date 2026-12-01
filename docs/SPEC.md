@@ -482,6 +482,17 @@ messages in the queue while it ran. The first replay in a process also pays
 threshold to ~13,000 messages/s for that one subscriber. `just bench-replay`
 prints both, and the arithmetic, for your own shape and hardware.
 
+**Those figures are for narrow rows, which a replay reads in one page.** Wide
+rows are read in pages of `REPLAY_PAGE_BYTES` (§5, "The replay"), and DuckDB
+decodes a whole Parquet row group for each page that reaches into it, so
+their replay is much slower per row. *Measured* on one machine, where
+`bench-replay` ran the narrow row at ~134,000 rows/s warm: 100,000 rows of
+~1 KB in ~1.8 s (~55,000 rows/s) and of ~8 KB in ~5.9 s (~17,000 rows/s).
+A feed above ~4,500 or ~1,400 messages/s respectively fills the default 8,192
+messages before such a replay ends, and the subscriber is dropped with
+`TooSlow` having done all the work. Size `max_backlog` for the widest rows a
+stream carries.
+
 Every number here comes from `benchmarks/replay.py`. Raise one of the two
 settings and check the other.
 
@@ -533,12 +544,21 @@ connections add their own queues, and an oversized inbound batch is admitted alo
 | broker | replies owed one publisher connection | `StreamHandle(max_in_flight=)`, 64 frames | the connection stops being read |
 | both | a connection's received frames | `max_queue` (16) × the frame limit (`transport_max_bytes` at the broker, `max_size` at a client) | the connection stops being read |
 | broker | one publish frame | `StreamHandle(max_message_bytes=)` per stream, 1 MiB | the connection is closed, 1009 |
-| broker | a replay | one batch at a time, into the bounded subscriber queue | — |
+| broker | a replay | a page of at most `REPLAY_PAGE_BYTES` (16 MiB of Arrow, or one row wider) per scan, cut by each row's own bytes, made into dicts 4,096 rows at a time, into the bounded subscriber queue — plus DuckDB's decode and the buffer's unsealed tail, below | the next page is read after this one |
 | client | a publisher's unanswered sends | `publish(max_in_flight=)`, 64 frames | `submit` waits |
 | client | a catch-up | `page_bytes` (64 MiB of Arrow) and optional `page_rows` per query | the next page is read after this one |
 | client | a `recv_many` batch, and the read it leaves waiting | `limit` rows, plus one during a catch-up | — |
 | client | a snapshot's rows from the broker | `max_tail`, 1,000,000 rows | the snapshot is refused |
 | client | a live view's unpublished rows | `max_tail`, 1,000,000 rows | the view stops; its next query raises |
+
+A replay's page is not all a replay costs. DuckDB decodes a whole Parquet row
+group (64 MiB of Arrow by litelink's default) for each page that reaches into
+it, once per DuckDB thread, and keeps what it read in its memory cache;
+`Storage(duckdb=DuckDBPolicy(...))` bounds both. And a scan that reaches the
+buffer registers litelink's whole unsealed tail, from the staging boundary up,
+and filters it by offset. That tail is cached per handle and shared by every
+query on it, not paid per replay or per subscriber, and it is bounded by the
+seal threshold only while a maintainer keeps sealing.
 
 ### A subscriber that walks away
 
@@ -672,9 +692,11 @@ every consumer cursor in the system would silently point somewhere else.
 ### The replay
 
 ```python
-reader = await asyncio.to_thread(log.scan, columns=…, start_offset=…, end_offset=…)
-while (batch := await asyncio.to_thread(_next_batch, reader)) is not None:
-    ...
+for each plan of offsets and row widths:    # _log._plan
+  for each page [low, top) cut from it:     # _log._paged
+    reader = await asyncio.to_thread(log.scan, columns=…, where=…, start_offset=low, end_offset=top)
+    while (batch := await asyncio.to_thread(_next_batch, reader)) is not None:
+        ...                                 # 4,096 rows of dicts at a time
 ```
 
 **Every blocking call is in a thread, and that is not an optimisation.** On the
@@ -686,12 +708,80 @@ buffer and reader each hold their own lock and its SQLite connections are opened
 Batches rather than rows, because that is the unit litelink hands back and the
 unit a thread hop should cost.
 
+**Pages rather than one scan, because one scan holds its whole range.**
+litelink's scan sorts its range in DuckDB and hands it back as one Arrow batch
+of up to a million rows, and that batch became dicts before the first row was
+sent, so one subscriber replaying `max_replay` wide rows could take more memory
+than the broker had. A replay reads `[start, frontier)` a page of offsets
+to a scan, and each page's scan, Arrow and dicts are released before the next
+is read. The first page is one offset, because nothing is known about a row's
+width before one has been read.
+
+**A page is cut by the bytes of the rows in it, not by an average.** Sized
+from the last page's bytes per row, as a catch-up's are, a page overshoots by
+however much wider the next rows are: 2,000 rows of ~2 KB followed by 1,000 of
+~256 KB came back as one page of 254 MiB against a 16 MiB budget. So a plan
+query reads each row's offset and its Arrow width — computed in SQL from the
+row's own values, erring high — over the next eight pages' worth of offsets,
+at most 2^18 of them, and the pages are cut from it: each takes the rows that
+fit in `REPLAY_PAGE_BYTES`, and at least one. A page can only come back with
+fewer rows than its plan saw, never more, because every row below the frontier
+was committed before the replay began and the log only loses rows from its
+floor. A plan that finds nothing is a fence or a filter's miss, and the next
+row is found with one query rather than walked to.
+
+`where=` is pushed into the plan and the scan where SQL compares as the
+compiled predicate does — a `str` on a string column, an `int` its integer
+column can hold, a `bool` on a boolean one, and lists of those — and the
+predicate still decides every row, so the pushdown only reads less. A filtered
+replay's pages are cut by the bytes of the rows that match, so a selective
+filter reads few, wide pages. The first row is read unfiltered, for the floor
+check in `_replay_from`.
+
+**One scan was one snapshot; pages are not.** Between two reads eviction or
+retention can raise the log's floor, and the next read would come back short —
+a hole in the middle of what the subscriber was sent. So once a plan, a page or
+the query that skips a fence returns nothing at its own low, the log's floor is
+read after it and before any of its rows is sent: either moves only upward and
+takes a prefix, so a floor at or below that low means the read saw every row it
+should. A floor above it ends the subscription with 4416 `evicted` at that
+offset: the subscriber holds a contiguous prefix and a refusal naming where it
+stops, as at subscribe. Checked before the rows rather than after them,
+because a floor raised into the middle of a page leaves that page's rows from
+the new floor up; sent first, they put the subscriber's cursor past the hole.
+
+Measured on one machine (Linux aarch64, 4 cores), peak RSS above an idle,
+warmed broker process and the time to send the replay, two runs or more each.
+The 120,000-row logs hold 113,000 rows in one compacted staging file and the
+rest in the buffer, and the replays are their last 100,000 rows; the filtered
+replay matches 2,000 rows on one string column. The narrow-then-wide log is
+2,000 rows of ~2 KB followed by 1,000 of ~256 KB, replayed whole.
+
+| rows | replay | one scan | pages |
+|---|---|---|---|
+| ~1 KB | all | 0.40 GiB, 1.3 s | 0.14 GiB, 1.7–1.8 s |
+| ~1 KB | filtered | 0.40 GiB, 0.9 s | 0.04–0.06 GiB, 0.2 s |
+| ~8 KB | all | 2.1 GiB, 3.3–3.5 s | 0.30–0.40 GiB, 5.8–6.2 s |
+| ~8 KB | filtered | 2.1 GiB, 2.2 s | 0.32–0.37 GiB, 0.7–0.8 s |
+| narrow then wide | all | 1.2–1.3 GiB, 0.8 s | 0.49–0.56 GiB, 2.2 s |
+
+The widest page in each is at most 16 MiB of Arrow. What remains is mostly
+DuckDB decoding a 64 MiB row group a page reaches into and caching what it
+read, and that is also what the time costs: a page smaller than a row group
+decodes it again for each, and its plan once more, which is why a wide
+unfiltered replay takes nearly twice as long as one scan. A
+`Storage(duckdb=DuckDBPolicy(memory_limit_mib=128, threads=1,
+memory_cache=False))` holds the 8 KB replay to 0.14 GiB, where one scan could
+not run at all: DuckDB refused its sort as out of memory. The narrow-then-wide
+log needs a limit of 256 MiB, where the pages hold 0.19 GiB and one scan is
+refused; at 128 MiB DuckDB cannot decode one of its row groups at all.
+
 **Measured, and the shape matters more than the number.** A replay is dominated
 by DuckDB reading Parquet, not by anything this library does:
 
 | | |
 |---|---|
-| fixed, per scan | ~11 ms warm; **~0.6 s cold** for the first scan in a process |
+| fixed, per scan | ~11 ms warm, paid by each page and plan of a paged replay; **~0.6 s cold** for the first scan in a process |
 | marginal | **~2.5 us/row** (≈390,000 rows/s) |
 | where it goes | ~48% DuckDB, ~11% Arrow→Python, ~41% encode |
 

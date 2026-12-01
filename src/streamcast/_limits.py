@@ -23,10 +23,19 @@ nothing from streamcast and is what litelink is for.
 **It is sized against `MAX_BACKLOG`, not independently.** A replay streams
 while live messages queue behind it, so a subscriber that takes longer to
 catch up than `MAX_BACKLOG` messages of live traffic is dropped the moment it
-arrives, having done all the work. The defaults hold with room: a replay reads
-at ~1M rows/s from local Parquet, so 100,000 messages is ~0.1 s, and a feed
-would have to run above 80,000 messages/s to put 8,192 messages into the queue
-in that time. Raise one and check the other.
+arrives, having done all the work. For narrow rows the defaults hold with
+room: a replay of the benchmark's trade row runs at ~390,000 rows/s warm
+(docs/SPEC.md §4, "Sizing"), so 100,000 messages is ~0.27 s, and a feed would
+have to run above ~30,000 messages/s to put 8,192 messages into the queue in
+that time.
+
+**Wide rows replay far slower, and the margin shrinks with them.** A replay is
+read in pages of `REPLAY_PAGE_BYTES`, and DuckDB decodes a whole Parquet row
+group for each page that reaches into it. Measured on one machine, where the
+benchmark's row ran at ~134,000 rows/s, 100,000 rows of ~1 KB replayed in
+~1.8 s (~55,000 rows/s) and of ~8 KB in ~5.9 s (~17,000 rows/s), so a feed above ~4,500 or ~1,400 messages/s respectively
+fills the default backlog before the replay ends, and the subscriber is
+dropped with `TooSlow` having done all the work. Raise one and check the other.
 """
 
 
@@ -142,6 +151,48 @@ page is the whole range, one query, and nothing bounds it.
 """
 
 
+REPLAY_PAGE_BYTES: Final = 16 * 2**20
+"""Arrow bytes one page of a broker's replay holds, at most: 16 MiB.
+
+A replay is read in pages of offsets, each one scan, and each page is cut by
+the bytes of the rows in it (`_log._paged`): a plan query reads every row's
+offset and Arrow width first, and a page takes the rows that fit. So a page
+holds at most this much Arrow, or one row wider than it, whatever the rows'
+widths; what one replay holds at a time is a page — its sort in DuckDB, its
+Arrow and the dicts made from it — rather than its whole range. Measured on
+100,000-row replays of a 120,000-row log, peak RSS above idle fell from 0.4
+GiB to 0.14 GiB with ~1 KB rows and from 2.1 GiB to 0.3-0.4 GiB with ~8 KB
+rows; and on 2,000 rows of ~2 KB followed by 1,000 of ~256 KB, from 1.2-1.3
+GiB to 0.5-0.6 GiB, with no page over 16 MiB (docs/SPEC.md §5, "The
+replay").
+
+**What it does not bound** is DuckDB's own working memory — it decodes a
+whole Parquet row group (64 MiB of Arrow by litelink's default) for any page
+that touches it, once per thread, and caches what it read unless
+`DuckDBPolicy(memory_cache=False)` — and litelink's unsealed buffer, which a
+scan reaching the buffer registers whole from the staging boundary up. That
+tail is shared by every query on the handle rather than paid per replay, and
+it is bounded by the seal threshold only while a maintainer keeps sealing.
+A true bound on one sorted scan needs a row- or byte-capped reader from
+litelink (nhobin219/litelink#235).
+
+**Smaller than a catch-up's `PAGE_BYTES`, because the broker is shared.** A
+catch-up's page is one consumer's memory; a replay's is the broker's, once per
+subscriber replaying at the time, and every publisher's connection rides on
+the broker staying up. The cost is time: a page smaller than a row group
+decodes it again for each, and the plan decodes it once more. Measured: an
+8 KB replay took 5.8-6.2 s against 3.3-3.5 s in one scan; 1 KB, 1.7-1.8 s
+against 1.3 s.
+Sized from the last page's average row instead, with no plan, the same 8 KB
+replay at 8, 16, 32 and 64 MiB took 9.0, 5.8, 4.4 and 3.5 s, holding 0.24,
+0.29, 0.38 and 0.45 GiB above idle: 16 MiB halves the slowdown 8 MiB costs,
+for a fifth more memory, and the larger budgets buy less time for each MiB
+they add.
+
+Not a setting: a module constant, which a test may patch on `_log`.
+"""
+
+
 def pages(page_bytes: int | None, page_rows: int | None) -> None:
     """Refuse a page budget that is not a positive int or None, at the call."""
     for keyword, value in (("page_bytes", page_bytes), ("page_rows", page_rows)):
@@ -215,6 +266,7 @@ __all__ = [
     "PAGE_BYTES",
     "PAGE_ROWS",
     "POLL_EVERY",
+    "REPLAY_PAGE_BYTES",
     "SEND_BATCH",
     "pages",
 ]
