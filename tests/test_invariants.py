@@ -188,10 +188,12 @@ def test_the_wire_key_order_comes_from_one_place():
     assert "_log.columns(log)" in stream_src
 
     replay_src = inspect.getsource(_log.rows)
-    assert (
-        "names = (COLUMN, STAMP, *declared) if stamped else (COLUMN, *declared)"
-        in replay_src
-    )
+    assert "names = _projected(log)" in replay_src
+    # One home for the projection, so a replay plan measures the columns its
+    # pages read (`_log._measure`).
+    projected_src = inspect.getsource(_log._projected)
+    assert "own = columns(log)" in projected_src
+    assert "(COLUMN, STAMP, *own) if stamped else (COLUMN, *own)" in projected_src
     # The order check is what makes popping the front sound.
     assert "tuple(batch.schema.names) != names" in replay_src
 

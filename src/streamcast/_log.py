@@ -43,12 +43,14 @@ the premise disappears.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from contextlib import aclosing
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 # litelink's own column name, imported rather than spelled again: a copy here
 # would be a second home for the fact, and its failure mode is a scan for a
@@ -249,16 +251,32 @@ rows is held to the page that holds them, which `replay` sizes in bytes.
 """
 
 
-SPREAD: Final = 8
-"""How many times wider in offsets than an unfiltered one a filtered replay
-page may be; see `_sized`."""
+PLAN_PAGES: Final = 8
+"""Pages' worth of bytes one replay plan aims to cover; see `_plan`.
+
+A plan decodes every Parquet row group its range touches, as a page does, so
+the fewer plans, the less of that is paid twice: at eight pages of 16 MiB, a
+plan spans two of litelink's 64 MiB row groups, and adds about one decode of
+each to the four or so its pages already cost.
+"""
+
+PLAN_OFFSETS: Final = 2**18
+"""Offsets one replay plan covers, at most, whatever the rows' widths.
+
+What bounds a plan's own memory: it holds an offset and a width per row, and
+a range of N offsets holds at most N rows, so 16 bytes a row in Arrow and a
+running total beside it, about 6 MiB at this cap. Without it, a filter that
+matched nothing for a while would widen the next plan without limit, and the
+plan that met a run of matches would hold every one.
+"""
 
 
 class Measured:
     """`table` as `rows` reads it, counting the Arrow it hands back.
 
-    What sizes the next page: the one just read, measured as it streamed,
-    rather than anything the table says about itself. A data file's size in
+    What sizes a catch-up's next page (`_snapshot`), and how far a replay's
+    first plan reaches: the page just read, measured as it streamed, rather
+    than anything the table says about itself. A data file's size in
     the manifest is compressed Parquet, which can be a hundredth of the
     Arrow it decodes to, and a page sized from it would overshoot by that.
     """
@@ -316,6 +334,14 @@ def span(
     return min(spans) if spans else None
 
 
+def _projected(log: Readable) -> tuple[str, ...]:
+    """The columns `rows` reads, in its order: the offset, the stamp, the row."""
+    own = columns(log)
+    stamped = STAMP in log.schema.names
+
+    return (COLUMN, STAMP, *own) if stamped else (COLUMN, *own)
+
+
 def _next_batch(reader: BatchReader) -> pa.RecordBatch | None:
     """One batch, or None at the end.
 
@@ -369,9 +395,8 @@ async def rows(
     `where` is SQL ANDed into the scan, for a caller that has a filter the
     query layer can apply; see `pushdown`.
     """
-    declared = columns(log)
-    stamped = STAMP in log.schema.names
-    names = (COLUMN, STAMP, *declared) if stamped else (COLUMN, *declared)
+    names = _projected(log)
+    stamped = STAMP in names
     # **Local tiers only, unless the stream says otherwise** (`published`,
     # which is `StreamHandle`'s `replay_published`). litelink's own default is to
     # read the published table too, so this is passed on every read rather
@@ -454,9 +479,16 @@ def rows_from(log: LogHandle, offset: int, *, published: bool = False) -> int:
     # `>=`, because a replay serves the requested offset itself. `>` counts
     # one fewer than the replay will produce, which made a bounded server
     # report "19 messages behind" for a subscribe that would have read 20.
-    quoted = f'SELECT count(*) AS n FROM log WHERE "{COLUMN}" >= {int(offset)}'
+    #
+    # **Named for the offset column, the one name no caller's column has.**
+    # litelink casts a result column to the log's column of the same name, so
+    # `count(*) AS n` on a stream with a boolean `n` read every count as 1, and
+    # a replay of any length passed `max_replay`. The offset column is a
+    # non-null int64, which a count is.
+    quoted = f'SELECT count(*) AS "{COLUMN}" FROM log WHERE "{COLUMN}" >= {int(offset)}'
+    counted = log.sql(quoted, published=published).read_all()[COLUMN]
 
-    return int(log.sql(quoted, published=published).read_all()["n"][0].as_py())
+    return int(counted[0].as_py())
 
 
 def earliest(log: LogHandle, *, published: bool = False) -> int | None:
@@ -601,27 +633,195 @@ def _next_offset(
 async def _still_holds(log: LogHandle, low: int, stop: int, published: bool) -> None:
     """Refuse `evicted` unless the log still serves everything from `low`.
 
-    Called after a read that returned nothing at `low` itself, once the first
-    row has been read. **One scan was one snapshot; pages are not.** A row
-    missing from a page is either an offset never issued — a restore's fence,
-    or a filter's miss — or a row eviction (or retention, for a replay that
-    reads the published table) took away between two pages. The second is a
-    hole in the middle of what the subscriber was sent, the one failure
-    invariant 1 forbids, and it is told from the first by the log's floor:
-    either moves only upward and takes a prefix, so a floor at or below `low`
-    read AFTER the page means the page's snapshot held every row from `low` up.
-    Read after rather than before for that reason.
+    Called after a read that returned nothing at `low` itself — a plan, a
+    page or a fence skip — once the first row has been read, and before any
+    row that read returned is yielded. **One scan was one snapshot; pages are
+    not.** A row missing from a read is either an offset never issued — a
+    restore's fence, or a filter's miss — or a row eviction (or retention,
+    for a replay that reads the published table) took away between two
+    reads. The second is a hole in the middle of what the subscriber was
+    sent, the one failure invariant 1 forbids, and it is told from the first
+    by the log's floor: either moves only upward and takes a prefix, so a
+    floor at or below `low` read AFTER the read means its snapshot held every
+    row from `low` up. Read after rather than before for that reason; a read
+    has taken its snapshot once it returns its first batch, because litelink
+    resolves the tiers before it hands back the reader.
+
+    **Before the read's rows, not after them.** A floor raised into the
+    middle of a page leaves that page's rows from the new floor up, and
+    yielding them first sends the rows above the hole and only then refuses:
+    the subscriber has processed them, its cursor stands past the hole, and
+    the rows in it are skipped for good.
 
     A floor above `low` may be a false alarm — eviction that passed `low`
-    after the page was read — and is refused anyway. The subscriber has a
-    contiguous prefix and a 4416 naming where it ends; a refusal it did not
-    need costs a reconnect, and a hole would cost the rows. Measured at 1.5 ms a check on a 120,000-row log.
+    after the read — and is refused anyway. The subscriber has a contiguous
+    prefix and a 4416 naming where it ends; a refusal it did not need costs a
+    reconnect, and a hole would cost the rows. Measured at 1.5 ms a check on a
+    120,000-row log.
     """
     floor = await thread(partial(earliest, log, published=published))
     if floor is None or floor > low:
         raise NotReplayable(
             "evicted", offset=low, earliest=stop if floor is None else floor
         )
+
+
+def width(value: str, kind: pa.DataType, depth: int = 0) -> str:
+    """SQL for at least the Arrow bytes one `kind` value, `value`, decodes to.
+
+    What a replay page is cut by (`_plan`), so it errs high, never low: a
+    validity byte for every value where Arrow keeps a bit, a byte for a
+    boolean, eight bytes of offset for every variable-width value where
+    Arrow keeps four. Exact in what grows with the data — a string's bytes,
+    a list's elements, a map's entries — because that is what a page of
+    wide rows is made of. Checked against the Arrow `rows` reads, page by
+    page, for every type a stream's schema can declare
+    (`tests/test_replay_pages.py`).
+
+    A type `_schema` cannot spell is refused: a stream whose log has one
+    cannot be greeted, so a replay never reaches it.
+    """
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return f"(coalesce(strlen({value}), 0) + 9)"
+
+    if pa.types.is_binary(kind) or pa.types.is_large_binary(kind):
+        return f"(coalesce(octet_length({value}), 0) + 9)"
+
+    if pa.types.is_struct(kind):
+        parts = [
+            width(
+                f"struct_extract({value}, '{child.name.replace(chr(39), chr(39) * 2)}')",
+                child.type,
+                depth,
+            )
+            for child in kind
+        ]
+        return f"(1 + {' + '.join(parts)})" if parts else "1"
+
+    if pa.types.is_map(kind):
+        key, item = f"_k{depth}", f"_v{depth}"
+        keys = width(key, kind.key_type, depth + 1)
+        items = width(item, kind.item_type, depth + 1)
+        return (
+            f"(9 + coalesce(list_sum(list_transform(map_keys({value}), "
+            f"lambda {key}: {keys})), 0) + coalesce(list_sum(list_transform("
+            f"map_values({value}), lambda {item}: {items})), 0))"
+        )
+
+    if pa.types.is_list(kind) or pa.types.is_large_list(kind):
+        element = f"_e{depth}"
+        each = width(element, kind.value_type, depth + 1)
+        return (
+            f"(9 + coalesce(list_sum(list_transform({value}, "
+            f"lambda {element}: {each})), 0))"
+        )
+
+    if pa.types.is_boolean(kind):
+        return "2"
+
+    if (
+        pa.types.is_integer(kind)
+        or pa.types.is_floating(kind)
+        or pa.types.is_fixed_size_binary(kind)
+    ):
+        return str(kind.bit_width // 8 + 1)
+
+    msg = f"a replay cannot measure a {kind} column"
+    raise TypeError(msg)
+
+
+def _measure(log: Readable) -> tuple[str, str]:
+    """The SQL for the bytes of one row `rows` reads, and a name to select it as.
+
+    The name is one the log has no column by: litelink casts a result column
+    to the log's column of the same name, as `rows_from` says.
+    """
+    # The offset column is litelink's and not in `log.schema`: an int64.
+    kinds = {COLUMN: pa.int64(), **{field.name: field.type for field in log.schema}}
+    total = " + ".join(
+        width('"' + name.replace('"', '""') + '"', kinds[name])
+        for name in _projected(log)
+    )
+    alias = "streamcast_width"
+    while alias in log.schema.names:
+        alias += "_"
+
+    return total, alias
+
+
+def _plan(
+    log: LogHandle,
+    low: int,
+    top: int,
+    measure: tuple[str, str],
+    where: str | None,
+    published: bool,
+) -> tuple[pa.Array, pa.Array]:
+    """The offset of every row a page over `[low, top)` returns, and the bytes
+    of the rows up to and including it.
+
+    In offset order, and read through the same `where` the pages are, so a
+    filter's misses cost nothing here either. The query keeps the one shape
+    litelink narrows to the tiers it could match — one SELECT over `log`,
+    AND-ed comparisons — so a plan reads no tier its pages would not.
+
+    **The running total is Arrow's, not DuckDB's.** A window `sum(...) OVER`
+    in the query buffers the columns its argument reads — every row's text, in
+    a plan of wide rows — where the width alone is one int64: measured at 310
+    MiB against 110 for a 40,000-row replay of 4 KB rows.
+    """
+    total, alias = measure
+    clause = "" if where is None else f" AND ({where})"
+    query = (
+        f'SELECT "{COLUMN}", {total} AS "{alias}" FROM log '
+        f'WHERE "{COLUMN}" >= {int(low)} AND "{COLUMN}" < {int(top)}{clause} '
+        f'ORDER BY "{COLUMN}"'
+    )
+    planned = log.sql(query, published=published).read_all()
+    widths = planned[alias].cast(pa.int64()).combine_chunks()
+    # Generated at import, so a type checker cannot see it.
+    ends = pc.cumulative_sum(widths)  # ty: ignore[unresolved-attribute]
+
+    return planned[COLUMN].combine_chunks(), ends
+
+
+def _cuts(ends: pa.Array, page_bytes: int) -> list[int]:
+    """Where each page starts, as an index into a plan's rows.
+
+    `ends` is the plan's running total of bytes. Greedy: a page takes every
+    next row that keeps it within `page_bytes`, and at least one, so a row
+    wider than the budget is read alone rather than never. A binary search
+    per page rather than a walk per row, so a plan of a quarter-million narrow
+    rows costs a few dozen lookups and no Python list of them.
+    """
+    starts: list[int] = []
+    at, spent = 0, 0
+    while at < len(ends):
+        starts.append(at)
+        after = bisect_right(ends, spent + page_bytes, lo=at, key=_value)
+        after = max(after, at + 1)
+        spent = _value(ends[after - 1])
+        at = after
+
+    return starts
+
+
+def _value(scalar: pa.Scalar) -> int:
+    return scalar.as_py()
+
+
+def _reach(nbytes: int, offsets: int, page_bytes: int) -> int:
+    """Offsets the next plan covers: `PLAN_PAGES` pages at the bytes per offset
+    the last read found, within `PLAN_OFFSETS`.
+
+    Bytes per OFFSET rather than per row, so a filter that matched one row in
+    fifty plans fifty times as far ahead and its pages stay full; and a plan
+    that found nothing plans as far as it may.
+    """
+    if nbytes <= 0:
+        return PLAN_OFFSETS
+
+    return max(1, min(PLAN_OFFSETS, PLAN_PAGES * page_bytes * offsets // nbytes))
 
 
 async def _paged(
@@ -633,16 +833,25 @@ async def _paged(
     published: bool,
     page_bytes: int,
 ) -> AsyncGenerator[tuple[int, int | None, dict[str, object]], None]:
-    """`rows` over `[start, stop)`, a page of at most `page_bytes` to a scan.
+    """`rows` over `[start, stop)`, at most `page_bytes` of Arrow to a scan.
 
     **Why pages, and not one scan.** litelink's scan sorts the range in DuckDB
     and hands it back as one Arrow batch of up to a million rows, so one scan
     of a whole replay held it whole, sorted and converted: measured at 0.4 GiB
     above idle for 100,000 rows of 1 KB and 2.0 GiB for 8 KB. A page bounds
     all three to its own rows, and the scan, its Arrow and its dicts are
-    released before the next is read. Pages are sized from the last, as a
-    catch-up's are (`span`), so a page holds about `page_bytes` of Arrow
-    whatever the row width.
+    released before the next is read.
+
+    **Pages are cut by each row's own bytes (`_plan`), not by an average.** A
+    page sized from the last page's bytes per row overshoots by however much
+    wider the next rows are: 2 KB rows followed by 256 KB ones made a page of
+    254 MiB against a 16 MiB budget. So a plan reads each row's offset and
+    width (`width`) — two numbers a row, with no row in it — over the next
+    `PLAN_PAGES` pages' worth of offsets, and `_cuts` makes pages of them that
+    each hold at most `page_bytes`, or one row wider than that. A page can
+    only hold fewer rows than its plan saw, never more: every row below
+    `stop` was committed before the replay began, and the log only loses
+    rows from its floor.
 
     **The first page is unfiltered and one offset wide.** `replay` yields the
     first row whatever `where` says, because `_stream._replay_from` measures
@@ -650,71 +859,67 @@ async def _paged(
     been read; and one offset is the only page whose size is known before a
     row has been measured.
 
-    **An empty page is a fence or a filter's miss, not the end**, so the next
-    row is found with one query rather than walked to: a restore fences 2**40
-    offsets without a WAL replica. Once a row has been read, every read that
-    did not return a row at its own low is followed by `_still_holds`.
+    **A plan that finds nothing is a fence or a filter's miss, not the end**,
+    so the next row is found with one query rather than walked to: a restore
+    fences 2**40 offsets without a WAL replica. Once a row has been read,
+    every plan or page that did not return a row at its own low is followed
+    by `_still_holds` before any of its rows is yielded.
     """
     low: int | None = start
-    size: int | None = None
-    read = False
-    while low is not None and low < stop:
-        top = min(low + (size or 1), stop)
-        page = Measured(log)
-        first: int | None = None
-        clause = where if read else None
-        async with aclosing(
-            rows(page, low, top, published=published, where=clause)
-        ) as got:
-            async for item in got:
-                if first is None:
-                    first = item[0]
+    nbytes = 0
+    while nbytes == 0:
+        if low is None or low >= stop:
+            return
 
+        page = Measured(log)
+        async with aclosing(rows(page, low, low + 1, published=published)) as got:
+            async for item in got:
                 yield item
 
         if page.rows:
-            if read and first != low:
-                await _still_holds(log, low, stop, published)
+            nbytes = max(page.nbytes, 1)
+            low += 1
+        else:
+            low = await thread(_next_offset, log, low + 1, stop, None, published)
 
-            read = True
-            size = _sized(page, top - low, page_bytes, filtered=clause is not None)
-            low = top
+    measure = _measure(log)
+    reach = _reach(nbytes, 1, page_bytes)
+    while low is not None and low < stop:
+        top = min(low + reach, stop)
+        offsets, ends = await thread(_plan, log, low, top, measure, where, published)
+        if not len(offsets):
+            found = await thread(_next_offset, log, top, stop, where, published)
+            # After the jump as well as the plan, so one check covers both.
+            await _still_holds(log, low, stop, published)
+            reach = PLAN_OFFSETS
+            low = found
             continue
 
-        found = await thread(_next_offset, log, top, stop, clause, published)
-        if read:
-            # After the jump as well as the page, so one check covers both.
+        if offsets[0].as_py() != low:
             await _still_holds(log, low, stop, published)
 
-        low = found
+        lows = [offsets[at].as_py() for at in _cuts(ends, page_bytes)]
+        for page_low, page_top in zip(lows, [*lows[1:], top], strict=True):
+            page = Measured(log)
+            async with aclosing(
+                rows(page, page_low, page_top, published=published, where=where)
+            ) as got:
+                checked = False
+                async for item in got:
+                    if not checked:
+                        checked = True
+                        if item[0] != page_low:
+                            await _still_holds(log, page_low, stop, published)
 
+                    yield item
 
-def _sized(page: Measured, offsets: int, page_bytes: int, *, filtered: bool) -> int:
-    """Offsets the next page asks for, from what this one held.
+            # The plan saw a row at `page_low`, so a page without one has
+            # lost it to the floor, and this refuses.
+            if not checked:
+                await _still_holds(log, page_low, stop, published)
 
-    Unfiltered, `span`'s rule: `page_bytes` over the Arrow bytes per row, so
-    a fence can only make a page smaller.
-
-    **A filtered page is sized by the offsets it covered**, because the scan
-    returns only the rows that match and DuckDB still decodes every Parquet
-    row group the page touches — the whole column chunk, even for one row of
-    it: measured at 46 ms for one row of a 7,140-row group of 8 KB rows, and
-    47 ms for 1,000. Sized by its matches alone, at an 8 MiB budget, a filter
-    matching 2% of 100,000 rows of 8 KB read about 100 pages of 20 rows and
-    took 7.7 s, against 2.2 s for the single scan it replaced; sized as below,
-    0.8 s at the default budget. So the page widens with the filter's
-    selectivity, at most `SPREAD` times the offsets an unfiltered page of the
-    same rows would cover: a filter that suddenly matches every row is held to
-    `SPREAD` pages' worth in the one page that meets it, rather than to
-    `1 / selectivity` of them.
-    """
-    by_row = span(page.nbytes / page.rows, page_bytes, None) or 1
-    if not filtered:
-        return by_row
-
-    by_offset = max(1, int(page_bytes * offsets // max(page.nbytes, 1)))
-
-    return min(by_offset, SPREAD * by_row)
+        reach = _reach(ends[len(ends) - 1].as_py(), top - low, page_bytes)
+        low = top
 
 
 async def replay(

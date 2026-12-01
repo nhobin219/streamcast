@@ -4,8 +4,9 @@ A replay used to be one scan of its whole range: DuckDB sorted it and handed
 it back as one Arrow batch, and every row of that batch became a dict before
 the first was sent. Measured on 100,000 rows of ~8 KB, that was 2.0 GiB above
 idle for one subscriber, on a broker whose `max_replay` admitted it. Now it is
-read in pages of `REPLAY_PAGE_BYTES` (`_log.replay`), each released before the
-next, and this test holds the peak to a bound the old path exceeds severalfold.
+read in pages of at most `REPLAY_PAGE_BYTES` (`_log.replay`), each released
+before the next, and this test holds the peak to a bound the old path exceeds
+severalfold.
 
 Measured in a child process, so the peak is this replay's and not whatever the
 suite allocated before it. The child warms up with a short replay first —
@@ -22,6 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import litelink
 import pyarrow as pa
 import pytest
 
@@ -35,11 +37,23 @@ test spends its time reading rather than writing; what a replay holds is the
 decoded rows, which compression does not shrink."""
 
 BOUND_MIB = 300
-"""Measured on Linux aarch64, 4 cores, Python 3.13: 623-627 MiB above the warm
-process with the single scan, 123-187 MiB paged — most of that DuckDB decoding
-a whole 64 MiB Parquet row group for each page that touches it. The bound sits
-at about half the old cost, so the old path cannot pass it, with room above the
-new one for a runner's allocator and thread count."""
+"""Measured on Linux aarch64, 4 cores, Python 3.13, with `DUCKDB`: 566-623 MiB
+above the warm process with the single scan, 103-126 MiB paged — most of that
+DuckDB decoding a whole 64 MiB Parquet row group for each page that touches
+it. The bound sits at about half the old cost, so the old path cannot pass it,
+with room above the new one for a runner's allocator. A replay plan that
+summed its widths in a DuckDB window, which buffers every row's text, measured
+310 MiB and failed it too."""
+
+DUCKDB = litelink.DuckDBPolicy(memory_limit_mib=1_024, threads=2)
+"""Pinned, so the bound measures the paging and not the runner.
+
+DuckDB decodes a row group per thread, and its default thread count is the
+host's cores: the same replay grew 76, 153, 195 and 225 MiB at 1, 4, 8 and 16
+threads, so on an unpinned larger runner the bound drifts toward its ceiling.
+Its default memory limit is a share of the host's RAM, for the same reason.
+The limit is well above what a page needs and below what the single scan's
+sort would, so it bounds DuckDB's pool without deciding the measurement."""
 
 SCHEMA = {
     "type": "object",
@@ -67,7 +81,7 @@ async def _measure(root: str) -> None:
     stream = streamcast.StreamHandle.open(
         streamcast.Stream(
             spec=streamcast.StreamSpec(name="wide", schema=SCHEMA),
-            storage=streamcast.Storage(root=Path(root)),
+            storage=streamcast.Storage(root=Path(root), duckdb=DUCKDB),
         ),
         initialization="create_if_absent",
     )

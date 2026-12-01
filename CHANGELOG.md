@@ -11,34 +11,60 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Fixed
 
-- A broker's replay reads its range in pages of about 16 MiB of Arrow
-  (`REPLAY_PAGE_BYTES`) rather than in one scan, so one subscriber resuming
-  `max_replay` wide rows can no longer take more memory than the broker has
-  (#272). Each page's DuckDB sort, Arrow batch and dicts are released before the
-  next is read, and dicts are built 4,096 rows at a time. A `where=` equality or
-  membership term on a string, integer or boolean column is also pushed into the
-  scan; the compiled filter still decides every row. Measured on one machine,
-  100,000-row replays of a 120,000-row log, peak RSS above idle and elapsed:
+- A broker's replay reads its range in pages of at most 16 MiB of Arrow
+  (`REPLAY_PAGE_BYTES`), or one row wider than that, rather than in one scan,
+  so one subscriber resuming `max_replay` wide rows no longer holds its whole
+  range at once (#272). Each page is cut by the bytes of the rows in it: a plan
+  query reads every row's offset and Arrow width first, so a page holds no more
+  when rows get wider. Each page's DuckDB sort, Arrow batch and dicts are
+  released before the next is read, and dicts are built 4,096 rows at a time.
+  A `where=` equality or membership term on a string, integer or boolean column
+  is also pushed into the plan and the scan; the compiled filter still decides
+  every row. Measured on one machine, peak RSS above idle and elapsed, for
+  100,000-row replays of a 120,000-row log, and for a log of 2,000 rows of
+  ~2 KB followed by 1,000 of ~256 KB:
 
   | rows | replay | before | after |
   |---|---|---|---|
-  | ~1 KB | all | 0.41 GiB, 1.1 s | 0.13 GiB, 1.4 s |
-  | ~1 KB | 2,000 matched | 0.41 GiB, 0.9 s | 0.05 GiB, 0.2 s |
-  | ~8 KB | all | 2.1 GiB, 2.9 s | 0.29 GiB, 5.8 s |
-  | ~8 KB | 2,000 matched | 2.1 GiB, 2.2 s | 0.27 GiB, 0.8 s |
+  | ~1 KB | all | 0.40 GiB, 1.3 s | 0.14 GiB, 1.7–1.8 s |
+  | ~1 KB | 2,000 matched | 0.40 GiB, 0.9 s | 0.04–0.06 GiB, 0.2 s |
+  | ~8 KB | all | 2.1 GiB, 3.3–3.5 s | 0.30–0.40 GiB, 5.8–6.2 s |
+  | ~8 KB | 2,000 matched | 2.1 GiB, 2.2 s | 0.32–0.37 GiB, 0.7–0.8 s |
+  | narrow then wide | all 3,000 | 1.2–1.3 GiB, 0.8 s | 0.49–0.56 GiB, 2.2 s |
 
-  A wide unfiltered replay takes about twice as long, because DuckDB decodes a
-  whole Parquet row group for each page that reaches into it. With a capped
-  `Storage(duckdb=DuckDBPolicy(memory_limit_mib=128, threads=1,
-  memory_cache=False))` the 8 KB replay holds 0.12 GiB; before, DuckDB refused
-  it as out of memory.
+  The page bounds what a replay holds in Arrow and dicts, not the whole
+  process. What remains is mostly DuckDB decoding a 64 MiB Parquet row group
+  for each page that reaches into it, per DuckDB thread, and caching what it
+  read; `Storage(duckdb=DuckDBPolicy(...))` bounds that. A scan that reaches
+  the buffer also registers litelink's whole unsealed tail, shared per handle
+  rather than per replay, and bounded by the seal threshold only while a
+  maintainer keeps sealing (nhobin219/litelink#235 asks litelink for a capped
+  reader).
+
+  **A wide replay is slower**, and that moves the backlog arithmetic. DuckDB
+  decodes a row group again for each page that reaches into it, and once more
+  for the plan, so 100,000 rows of ~8 KB replay at ~17,000 rows/s, nearly
+  twice as long as one scan. A feed above ~1,400 messages/s now fills the
+  default 8,192-message backlog during such a replay, where it took ~2,400
+  before; size `max_backlog` for the widest rows a stream carries (docs/SPEC.md
+  §4, "Sizing"). With a capped `Storage(duckdb=DuckDBPolicy(memory_limit_mib=128,
+  threads=1, memory_cache=False))` the 8 KB replay holds 0.14 GiB, where DuckDB
+  refused the one scan as out of memory; the narrow-then-wide replay needs a
+  256 MiB limit, at which it holds 0.19 GiB and the one scan is refused.
 
   Pages are separate reads, so eviction or retention can raise the log's floor
-  between two of them. A replay that finds it above the next page's start ends
-  with 4416 `evicted` at the first offset it did not send, rather than serving
-  past the gap: the subscriber holds a contiguous prefix, and its next `recv`
-  raises `NotReplayable` naming where it stops, as a refused subscribe does.
-  Frames, the greeting and the refusal are unchanged.
+  between two of them. A replay that finds it above the start of a page or plan
+  ends with 4416 `evicted` at the first offset it did not send, before it sends
+  any row of that read, rather than serving past the gap: the subscriber holds a
+  contiguous prefix, and its next `recv` raises `NotReplayable` naming where it
+  stops, as a refused subscribe does. Frames, the greeting and the refusal are
+  unchanged.
+
+- A bounded broker refused a too-distant subscribe by counting the rows it
+  would replay with a query whose answer litelink cast to a caller's column
+  named `n`. On a stream with a boolean `n`, every count read as 1, so a
+  `max_replay` of any size admitted a replay of any length. The count is now
+  selected under the offset column's name, which no caller's column has.
 
 ### Changed
 

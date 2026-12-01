@@ -23,6 +23,7 @@ from websockets.frames import Close
 import streamcast
 from streamcast import _filter, _log
 from streamcast._protocol import decode
+from streamcast._schema import to_arrow
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -126,19 +127,155 @@ class TestEveryRowOnceInOrder:
         assert paged == whole
         assert len(pages) > 1, "the budget should have split the range"
 
-    async def test_a_page_holds_about_its_budget(self, log, pages):
-        """Sized from the last page's bytes per row, as a catch-up's is.
+    async def test_a_page_holds_its_budget(self, log, pages):
+        """Cut by each row's own bytes: at most the budget, or one row.
 
-        Falsified by sizing every page ten times wider.
+        Falsified by cutting each page at ten times the budget.
         """
         budget = 400
         await replayed(log, 1, 81, page_bytes=budget)
-        widest = max(row_bytes / rows for rows, row_bytes in pages if rows)
+        assert all(nbytes <= budget for rows, nbytes in pages if rows > 1), pages
         assert len(pages) > 5
-        assert all(nbytes <= budget + 2 * widest for _rows, nbytes in pages), pages
 
     async def test_an_empty_range_reads_nothing(self, log):
         assert await replayed(log, 81, 81, page_bytes=150) == []
+
+
+class TestTheBudgetHoldsWhateverTheRows:
+    """A page is bounded by the bytes of the rows in it, not by an average."""
+
+    async def test_rows_that_widen_do_not_widen_the_page(self, tmp_path, pages):
+        """Narrow rows, then rows a hundred times wider, in one replay.
+
+        Sized from the last page's average row, the first page to meet the
+        wide rows asked for as many offsets as the narrow ones fitted, and
+        held every wide row at once.
+
+        Falsified by measuring a string as its offset alone (`width` without
+        `strlen`): one page held 99 rows, 83 KB against 5 KB.
+        """
+        schema = _log.with_system(pa.schema([pa.field("body", pa.string(), False)]))
+        handle = litelink.new(
+            tmp_path,
+            "widening",
+            schema=schema,
+            config=litelink.LogConfig(target_seal_size=4 * 1024),
+        )
+        with handle:
+            narrow = [{"body": "n" * 20, _log.STAMP: i} for i in range(60)]
+            wide = [{"body": "w" * 2_000, _log.STAMP: i} for i in range(40)]
+            handle.extend(narrow + wide)
+            handle.seal(flush=True)
+            budget = 5_000
+            got = await replayed(handle, 1, 101, page_bytes=budget)
+
+        assert [offset for offset, _ in got] == list(range(1, 101))
+        assert max(rows for rows, _nbytes in pages) > 2, "narrow pages hold many"
+        assert all(nbytes <= budget for rows, nbytes in pages if rows > 1), pages
+
+    async def test_every_type_a_schema_declares_is_measured_at_least_whole(
+        self, tmp_path, pages
+    ):
+        """`width` errs high against the Arrow `rows` reads, at every depth.
+
+        Nulls, empty values and widths from nothing to hundreds of bytes, in
+        every column type `_schema` maps a JSON Schema to, nested in each
+        other. Every page of more than one row is within its budget.
+
+        Falsified by measuring a map by its keys alone, and separately a list
+        by its offsets alone: pages of several rows over the budget came back.
+        """
+        handle = litelink.new(
+            tmp_path,
+            "typed",
+            schema=TYPED,
+            config=litelink.LogConfig(target_seal_size=8 * 1024),
+        )
+        with handle:
+            handle.extend([typed(i) for i in range(150)])
+            handle.seal(flush=True)
+            handle.extend([typed(i) for i in range(150, 200)])
+            for budget in (500, 3_000, 20_000):
+                pages.clear()
+                got = await replayed(handle, 1, 201, page_bytes=budget)
+                assert [offset for offset, _ in got] == list(range(1, 201))
+                assert len(pages) > 2
+                assert all(nbytes <= budget for rows, nbytes in pages if rows > 1), (
+                    budget,
+                    pages,
+                )
+
+    def test_a_type_no_schema_declares_is_refused(self):
+        with pytest.raises(TypeError, match="cannot measure"):
+            _log.width('"d"', pa.date32())
+
+
+TYPED = _log.with_system(
+    to_arrow(
+        {
+            "type": "object",
+            "properties": {
+                "b": {"type": ["boolean", "null"]},
+                "i": {"type": "integer", "format": "int32"},
+                "f": {"type": ["number", "null"], "format": "float"},
+                "s": {"type": ["string", "null"]},
+                "bin": {"type": ["string", "null"], "contentEncoding": "base64"},
+                "fx": {
+                    "type": ["string", "null"],
+                    "contentEncoding": "base64",
+                    "format": "bytes4",
+                },
+                "st": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "t": {"type": ["string", "null"]},
+                    },
+                    "required": ["a", "t"],
+                    "additionalProperties": False,
+                },
+                "m": {
+                    "type": ["object", "null"],
+                    "additionalProperties": {
+                        "type": ["array", "null"],
+                        "items": {"type": "integer"},
+                    },
+                },
+                "ls": {
+                    "type": ["array", "null"],
+                    "items": {
+                        "type": "object",
+                        "properties": {"q": {"type": ["string", "null"]}},
+                        "required": ["q"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["b", "i", "f", "s", "bin", "fx", "st", "m", "ls"],
+        }
+    )
+)
+
+
+def typed(i: int) -> dict[str, Any]:
+    """A `TYPED` row whose width runs from nothing to hundreds of bytes."""
+    w = (0, 1, 5, 50, 400)[i * 7 % 5]
+    return {
+        "b": None if i % 7 == 0 else i % 2 == 0,
+        "i": i,
+        "f": None if i % 5 == 0 else 1.5,
+        "s": None if i % 3 == 0 else "x" * w,
+        "bin": None if i % 4 == 0 else b"y" * w,
+        "fx": None if i % 6 == 0 else b"abcd",
+        "st": {"a": i, "t": None if i % 2 else "z" * w},
+        "m": None
+        if i % 8 == 0
+        else {f"k{j}": None if j % 3 == 0 else list(range(j)) for j in range(w % 13)},
+        "ls": None
+        if i % 10 == 0
+        else [{"q": None if j % 2 else "w" * j} for j in range(w % 11)],
+        _log.STAMP: i,
+    }
 
 
 class TestFilters:
@@ -183,10 +320,11 @@ class TestFilters:
         assert got == whole
 
     async def test_a_selective_filter_reads_wider_pages(self, log, pages):
-        """A page is sized by the offsets it covered, so a filter matching one
-        row in five reads fewer pages than the same range unfiltered.
+        """A page is cut by the bytes of the rows that match, so a filter
+        matching one row in five reads fewer pages than the same range
+        unfiltered.
 
-        Falsified by sizing filtered pages by their matches alone.
+        Falsified by planning without the filter: as many pages as unfiltered.
         """
         where = {"key": "k2"}
         predicate = _filter.compile_where(where)
@@ -271,6 +409,149 @@ class TestTheLogMovingBetweenPages:
         assert got, "rows were sent before the floor moved"
         assert raised.value.why == "evicted"
         assert raised.value.fields == {"offset": len(got) + 1, "earliest": SEALED + 1}
+
+    @pytest.mark.parametrize(("planned", "returns"), [(42, "from 47"), (32, "none")])
+    async def test_a_floor_raised_under_a_plan_is_refused_before_its_rows(
+        self, log, monkeypatch, planned, returns
+    ):
+        """A plan is a read of its own, and the floor is checked after it.
+
+        Plans of ten offsets, and the sealed files truncated to 47 just
+        before the plan from `planned` reads. From 42 the plan finds rows
+        from 47 up; from 32 it finds none, and the next row is 47. Either
+        way the rows in between were taken after the last page, and the
+        replay stops at the plan's low with nothing above it sent.
+
+        Falsified by dropping the check after a plan whose first row is above
+        its low (from 42: the replay went on to 47 after 41), and
+        separately the check after an empty plan (from 32: to 47 after 31).
+        """
+        monkeypatch.setattr(_log, "PLAN_OFFSETS", 10)
+        log.publish(flush=True)
+        plan = _log._plan
+        lows: list[int] = []
+
+        def truncating(handle, low, top, *args):
+            lows.append(low)
+            if low == planned:
+                assert handle.truncate(below=SEALED) == 47
+
+            return plan(handle, low, top, *args)
+
+        monkeypatch.setattr(_log, "_plan", truncating)
+        got: list[int] = []
+        with pytest.raises(streamcast.NotReplayable) as raised:
+            async for offset, _frame in _log.replay(log, 1, 81):
+                got.append(offset)
+
+        assert planned in lows, lows
+        assert got == list(range(1, planned)), returns
+        assert raised.value.why == "evicted"
+        assert raised.value.fields == {"offset": planned, "earliest": 47}
+
+    async def test_a_floor_raised_into_the_next_page_sends_nothing_above_it(
+        self, log, monkeypatch
+    ):
+        """The page that comes back short is checked BEFORE any row of it is sent.
+
+        The sealed files are published and truncated from the hook that ends
+        the second page — whole files only, so to 47 — a floor strictly inside
+        the third page: that page
+        returns rows, from the new floor up, and the rows below it are gone.
+        Served through `serve_subscriber`, the subscriber holds the prefix it
+        had and a 4416 naming where it ends, and is never sent an offset above
+        the hole.
+
+        Falsified by checking the floor after the page's rows are yielded, as
+        the first paged replay did: the subscriber was sent 47-63 and then
+        refused, so a cursor stood at 63 with 31-46 skipped for good.
+        """
+        monkeypatch.setattr(_log, "REPLAY_PAGE_BYTES", 1500)
+        log.publish(flush=True)
+        scans: list[tuple[int, int]] = []
+        scan, close = _log.Measured.scan, _log.Measured.close
+        floor: int | None = None
+
+        def recording(self, **kwargs):
+            scans.append((kwargs["start_offset"], kwargs["end_offset"]))
+            return scan(self, **kwargs)
+
+        def truncating(self):
+            nonlocal floor
+            close(self)
+            if len(scans) == 2:
+                floor = log.truncate(below=SEALED)
+
+        monkeypatch.setattr(_log.Measured, "scan", recording)
+        monkeypatch.setattr(_log.Measured, "close", truncating)
+        stream = streamcast.StreamHandle("pages", log=log)
+        peer = _Peer(last=80)
+        try:
+            with pytest.raises(streamcast.NotReplayable) as raised:
+                await stream.serve_subscriber(peer, 1)
+        finally:
+            await stream.aclose()
+
+        assert floor is not None, "the truncation ran between pages"
+        low, top = scans[2]
+        assert low < floor < top, ("the floor landed inside the next page", scans)
+        sent = peer.offsets()
+        assert sent == list(range(1, len(sent) + 1)), "a hole in what was sent"
+        assert sent[-1] < floor, "sent rows above the hole"
+        assert raised.value.why == "evicted"
+        assert raised.value.fields == {"offset": len(sent) + 1, "earliest": floor}
+
+
+class TestACallersColumnNamedN:
+    """A count or a minimum is selected under a name no caller's column has.
+
+    litelink casts each result column to the log's column of the same name,
+    so a query that aliased its answer `n` had it cast to the caller's `n`.
+    """
+
+    @pytest.fixture
+    def flagged(self, tmp_path) -> Iterator[WriteHandle]:
+        """Offsets 1-30, with a boolean column `n` that is never null."""
+        schema = _log.with_system(pa.schema([pa.field("n", pa.bool_(), False)]))
+        handle = litelink.new(tmp_path, "flagged", schema=schema)
+        with handle:
+            handle.extend([{"n": i % 2 == 0, _log.STAMP: i} for i in range(30)])
+            yield handle
+
+    def test_rows_from_counts_past_a_boolean_n(self, flagged):
+        """Falsified by selecting `count(*) AS n`: every count became 1."""
+        assert _log.rows_from(flagged, 1) == 30
+        assert _log.rows_from(flagged, 26) == 5
+
+    async def test_max_replay_refuses_past_a_boolean_n(self, flagged):
+        """Falsified by selecting `count(*) AS n`: the subscribe was admitted
+        and replayed all 30 rows past a bound of 10."""
+        stream = streamcast.StreamHandle("flagged", log=flagged, max_replay=10)
+        peer = _Peer(last=30)
+        try:
+            # 30 offsets behind is past the bound, so `_resolve` asks
+            # `rows_from` how many rows that is before it refuses.
+            with pytest.raises(streamcast.NotReplayable) as raised:
+                await stream.serve_subscriber(peer, 1)
+        finally:
+            await stream.aclose()
+
+        assert raised.value.why == "too_old"
+        assert raised.value.fields["behind"] == 30
+        assert peer.offsets() == []
+
+    def test_the_next_row_is_found_past_a_boolean_n(self, flagged):
+        """Falsified by selecting `min(...) AS n`: offset 5 came back as 1."""
+        assert _log._next_offset(flagged, 5, 31, None, False) == 5
+
+    def test_an_empty_range_has_no_next_row_past_a_non_null_n(self, log):
+        """`SCHEMA`'s `n` is a non-nullable int64.
+
+        Falsified by selecting `min(...) AS n`: the NULL minimum of an empty
+        range was refused by the cast to the non-nullable `n`.
+        """
+        assert _log._next_offset(log, 81, 2**40, None, False) is None
+        assert _log._next_offset(log, 5, 81, '"n" = 70', False) == 71
 
 
 class _Peer:
