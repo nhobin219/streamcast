@@ -7,6 +7,18 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## 0.30.3 — 2026-12-02
+
+### Fixed
+
+- Durable topics require litelink 0.15.1, which preserves null nested values
+  through reads and compaction (nhobin219/litelink#237). Replaying a null struct
+  with a required child no longer fails, and compaction preserves null lists
+  of structs rather than turning them into empty lists. The dependency floor
+  prevents a broker from resolving the affected 0.15.0 release. Upgrading does
+  not repair data already damaged by compaction with an earlier litelink
+  (nhobin219/litelink#238).
+
 ## 0.30.2 — 2026-12-01
 
 ### Fixed
