@@ -73,18 +73,6 @@ the publisher back — rather than anything being refused. Per stream, across
 all its publishers.
 """
 
-MAX_IN_FLIGHT: Final = 64
-"""Publish frames a connection may have unanswered — both ends' default.
-
-The client's window: enough that a publisher calling `submit` keeps the
-server's writer fed, so its rows group into one commit rather than one round
-trip each; few enough that a dropped connection leaves a short tail to check
-on reconnect (`docs/SPEC.md` §6b). The server's bound: how many replies it
-will owe one connection before it stops reading it — backpressure at the
-socket, not an error. `BrokerConfig` take one int or a map choosing the
-window for connections to each served stream; it is not a stream-wide total.
-The two ends share a default.
-"""
 
 MAX_MESSAGE_BYTES: Final = 2**20
 """Bytes one publish frame to a stream may carry, as the server receives it.
@@ -259,7 +247,6 @@ __all__ = [
     "INBOX_RESUME_AT",
     "MAX_BACKLOG",
     "MAX_INBOUND",
-    "MAX_IN_FLIGHT",
     "MAX_MESSAGE_BYTES",
     "MAX_PUBLISHERS",
     "MAX_TAIL",

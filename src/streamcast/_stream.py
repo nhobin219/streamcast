@@ -78,7 +78,6 @@ from streamcast._errors import (
 from streamcast._limits import (
     DEDUPE_WINDOW,
     MAX_BACKLOG,
-    MAX_IN_FLIGHT,
     MAX_INBOUND,
     MAX_PUBLISHERS,
     MAX_REPLAY,
@@ -98,6 +97,7 @@ from streamcast._protocol import (
     publish_error,
     refusal,
 )
+from streamcast._publish import MAX_IN_FLIGHT
 from streamcast._published import BATCH, ReadCache
 from streamcast._spec import NAME, Initialization, Stream, StreamSpec
 from streamcast._stats import Stats

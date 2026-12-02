@@ -345,7 +345,8 @@ src/streamcast/
                     the registry and the HTTP control API
     _asgi.py        the WebSocket transport under that app, behind `Peer`
     _children.py    the maintainer and litestream children, grouped by credentials
-    _client.py      connect, Subscription, and close code → exception
+    _connect.py     full connect: builds archive recovery and the remote cursor
+    _client.py      socket connector, Subscription, and close code → exception
 ```
 
 `_stream.py` is where the correctness lives and `_broker/`, `_asgi.py` and `_client.py` are

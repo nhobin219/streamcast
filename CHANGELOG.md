@@ -7,6 +7,17 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Changed
+
+- The socket connector takes archive recovery and the remote cursor through
+  protocols, so publish and subscribe modules reach no heavy dependency.
+  `streamcast.connect` keeps every keyword, default and eager validation,
+  including catch-up's `page_bytes` and `page_rows`. The shared publish window
+  default lives beside the publisher. This prepares the light client boundary
+  for 0.31.0 without changing the full public API or the wire.
+
 ## 0.30.2 — 2026-12-01
 
 ### Fixed

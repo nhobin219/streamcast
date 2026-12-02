@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 import streamcast
-from streamcast._limits import MAX_BACKLOG, MAX_IN_FLIGHT, MAX_INBOUND
+from streamcast._limits import MAX_BACKLOG, MAX_INBOUND
+from streamcast._publish import MAX_IN_FLIGHT
 from tests.hosting import application
 
 

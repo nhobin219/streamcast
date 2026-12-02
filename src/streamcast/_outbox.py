@@ -99,9 +99,9 @@ from streamcast._errors import (
     StoreBehindBroker,
     StreamMismatch,
 )
-from streamcast._limits import BACKOFF, MAX_IN_FLIGHT, POLL_EVERY, SEND_BATCH
+from streamcast._limits import BACKOFF, POLL_EVERY, SEND_BATCH
 from streamcast._protocol import check_publisher_id, stream_name
-from streamcast._publish import Publication, publish
+from streamcast._publish import MAX_IN_FLIGHT, Publication, publish
 from streamcast._store import (
     _transient_connection_error,
     _unclassified_connection_error,

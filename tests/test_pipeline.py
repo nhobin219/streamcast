@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 import streamcast
-from streamcast._limits import MAX_IN_FLIGHT
+from streamcast._publish import MAX_IN_FLIGHT
 from streamcast._writer import Writer
 
 SCHEMA: dict[str, Any] = {

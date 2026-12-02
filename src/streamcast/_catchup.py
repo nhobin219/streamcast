@@ -45,6 +45,7 @@ from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Final
 
 from streamcast import _filter, _metadata, _schema, _snapshot
+from streamcast._client import Handshake
 from streamcast._columns import parse
 from streamcast._errors import NotReplayable, StreamcastError
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
@@ -131,6 +132,78 @@ def _credentials_help(
         f"  * To skip the gap and accept the loss, reconnect with "
         f"offset=streamcast.EARLIEST, or with no offset at all for live only."
     )
+
+
+class CatchUp:
+    """Recovery policy for a refused replay; no socket is held across a read."""
+
+    def __init__(
+        self,
+        *,
+        s3_options: S3Options | None,
+        retries: int,
+        where: Where | None,
+        page_bytes: int | None,
+        page_rows: int | None,
+        memory_limit: str | None,
+        metadata: str | None,
+    ) -> None:
+        self._s3 = s3_options
+        self._retries = retries
+        self._where = where
+        self._page_bytes = page_bytes
+        self._page_rows = page_rows
+        self._memory_limit = memory_limit
+        self._metadata = metadata
+
+    async def recover(
+        self, refused: NotReplayable, handshake: Handshake, start: int | None
+    ) -> Catcher:
+        """Prepare the gap before handing it to a subscription.
+
+        `Catcher` opens the connection after the gap is closed and at the
+        offset the tables actually reached, looping if the server moved on.
+        """
+        if refused.why not in RECOVERABLE:
+            raise refused
+
+        connection, probe = await handshake(None)
+        name = probe.stream
+        # One throwaway live connection, always. Something has to describe
+        # the stream until the real connection exists — `durable`, `schema`
+        # and `metadata` are properties of the STREAM rather than of a
+        # connection — and the greeting is where its metadata file and id are
+        # published. `end_offset` and `replay` are replaced when the socket
+        # opens.
+        await connection.close()
+
+        uri = self._metadata or probe.metadata
+        if uri is None:
+            raise nowhere_to_read(name)
+
+        start = start if isinstance(start, int) else 1
+        # The greeting's id checks the file is this stream's; a caller who
+        # named a file meant that one, and is trusted to.
+        catcher = Catcher(
+            uri,
+            probe.stream_id if self._metadata is None else None,
+            name,
+            self._s3,
+            start,
+            self._retries,
+            handshake,
+            self._where,
+            page_bytes=self._page_bytes,
+            page_rows=self._page_rows,
+            memory_limit=self._memory_limit,
+        )
+        # BEFORE handing anything back, so an unreadable table raises here
+        # rather than from whatever line first calls `recv`. Entering the
+        # block has to keep meaning that the subscription works.
+        await catcher.prepare()
+
+        catcher.info = probe
+        return catcher
 
 
 class Catcher:
@@ -468,6 +541,7 @@ def nowhere_to_read(name: str) -> CatchUpUnavailable:
 __all__ = [
     "CATCH_UP_RETRIES",
     "RECOVERABLE",
+    "CatchUp",
     "CatchUpUnavailable",
     "Catcher",
     "nowhere_to_read",

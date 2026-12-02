@@ -28,13 +28,8 @@ from pydantic import (
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from streamcast import _schema
-from streamcast._limits import (
-    MAX_BACKLOG,
-    MAX_IN_FLIGHT,
-    MAX_INBOUND,
-    MAX_PUBLISHERS,
-    MAX_REPLAY,
-)
+from streamcast._limits import MAX_BACKLOG, MAX_INBOUND, MAX_PUBLISHERS, MAX_REPLAY
+from streamcast._publish import MAX_IN_FLIGHT
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 Initialization = Literal["open_existing", "create_if_absent", "restore_published"]
