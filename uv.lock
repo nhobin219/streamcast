@@ -742,7 +742,7 @@ wheels = [
 
 [[package]]
 name = "litelink"
-version = "0.15.0"
+version = "0.15.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -751,12 +751,12 @@ dependencies = [
     { name = "pyiceberg", extra = ["pyarrow", "sql-sqlite"] },
     { name = "xxhash" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/b4/b47ade318915e8808a81836668b5836db7c5ca05e6b59f5fb019cd7b81ef/litelink-0.15.0.tar.gz", hash = "sha256:0e97543b05c006fd656a4c857eaa39dd7711bfce8263d3a10d8cf3a17e2fd1ae", size = 381964, upload-time = "2026-11-24T21:10:43.901Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/78/bd/44a97e29ab44d6d1ca929c25705ebd09e2c2ad20dc29655c2c9e4c601d34/litelink-0.15.1.tar.gz", hash = "sha256:fc9acfe2f48b3d95f9612cb7c0bddbc78e527e6e1d5fc6dfe766c0efe15c0b37", size = 385131, upload-time = "2026-12-02T00:20:48.239Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ca/5a/4f0aa5c5580999bf87619aad1e4c235ccce158ddc10a1a1bc078f83e5500/litelink-0.15.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:8290dd5917bf7d68b95c95766f1ee66e304bed96473110470983252cbbe91fdb", size = 44261081, upload-time = "2026-11-24T21:10:31.136Z" },
-    { url = "https://files.pythonhosted.org/packages/bb/1d/05f33a6785f0af2c93aaea7f788766adaf4b2714f2ffcef4f4fbafaf1799/litelink-0.15.0-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:3420f262fbb243280724462baba7d0aaa47c9354f423191e7a8912338e6e635b", size = 46982675, upload-time = "2026-11-24T21:10:34.033Z" },
-    { url = "https://files.pythonhosted.org/packages/05/23/4b630da6beb06b121c78d3eb87a11cfdbcd27e49759ba7d64ce8a3ba7733/litelink-0.15.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:54db978347e30807ef528af561fbb804a42987082dadb2325b413e183b925821", size = 56131682, upload-time = "2026-11-24T21:10:37.955Z" },
-    { url = "https://files.pythonhosted.org/packages/03/29/7cad1f51463c4d385e3838dcc7b8d658fe68b9550b8014234404c30f22f3/litelink-0.15.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:d441083a212cf6df258121ac39775edf7f26e8e4c95bd504bf08276e1d7ec8b1", size = 60029680, upload-time = "2026-11-24T21:10:41.481Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/c0/a525c2fbf914eda78fa3c42bf674a9f8006bac81d5c2769199cba508093c/litelink-0.15.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:925fe71d607f0d01777d36ea81ddaa78a393ca3963333864c95365b620720058", size = 44263906, upload-time = "2026-12-02T00:20:36.574Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/a4/27066b31b533572fbc893a84daa57c5cf64853fb1bf127465540f63b1711/litelink-0.15.1-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:f576f21e2ebb0f0160dbec1862e68ed536d82f34c6d739ac8131d26bf8cb8d52", size = 46985498, upload-time = "2026-12-02T00:20:39.837Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/1d/92497de8d29d4f869565a3d6530889230c9b64aeff0f379902aa47447886/litelink-0.15.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:2d4bd3e7194f18d7fb4d1595564496b771042f0c3cfd6fc8a672d7ffdc6047cc", size = 56134509, upload-time = "2026-12-02T00:20:42.471Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/08/8a6331abf218914ddc4199b8aeb7fe8ce3fd6fefb24686c36f57a27392ad/litelink-0.15.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:4ec0493d64192350f522345f443af1e68303ad23e02c6435382d50d50b04d182", size = 60032505, upload-time = "2026-12-02T00:20:45.794Z" },
 ]
 
 [[package]]
@@ -2131,7 +2131,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.141.1" },
-    { name = "litelink", specifier = ">=0.15,<0.16" },
+    { name = "litelink", specifier = ">=0.15.1,<0.16" },
     { name = "msgspec", specifier = ">=0.18" },
     { name = "opentelemetry-api", specifier = ">=1.30.0,<2" },
     { name = "psycopg", marker = "extra == 'postgres'", specifier = ">=3.1" },
