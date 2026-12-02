@@ -1,0 +1,46 @@
+[project]
+name = "streamcast-client"
+version = "0.30.3"
+description = "Publish and subscribe to streamcast over WebSockets without broker dependencies."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11,<3.15"
+authors = [{ name = "Nico Bautista Hobin", email = "nico@penca.io" }]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3 :: Only",
+    "Typing :: Typed",
+]
+dependencies = [
+    # Explicit histogram boundaries advisory starts at API 1.30. No SDK here:
+    # the embedding application owns providers and exporters.
+    "opentelemetry-api>=1.30.0,<2",
+    # The transport, and the interface this library is shaped after. 14 is the
+    # floor because `websockets.asyncio` is what everything here imports: the
+    # legacy `websockets.server`/`websockets.client` implementation is
+    # deprecated, and the two have different connection objects, so a build
+    # that resolved 12 would import successfully and fail at `serve`. The cap
+    # is because `recv_many` reads a private queue (`_client._arrived`):
+    # raise it once `tests/test_batches.py` passes against the next major.
+    "websockets>=14,<18",
+    # Serialisation is on the hot path in BOTH directions — every publish
+    # encodes a row, every replayed row re-encodes one — which is what earns
+    # a compiled dependency here. Measured against stdlib `json` on a
+    # six-column trade row: 0.285 us against 5.815 to encode (20.4x) and
+    # 0.386 against 4.989 to decode (12.9x). At stdlib speed the encode would
+    # cost more than the Parquet read it rides on.
+    "msgspec>=0.18",
+]
+
+[project.urls]
+Source = "https://github.com/nhobin219/streamcast"
+Specification = "https://github.com/nhobin219/streamcast/blob/main/docs/SPEC.md"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "src"
+module-name = "streamcast_client"

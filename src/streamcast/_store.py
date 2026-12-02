@@ -50,7 +50,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 
-from streamcast._tasks import join
+from streamcast_client._tasks import join
 
 try:
     import psycopg

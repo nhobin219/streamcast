@@ -16,11 +16,9 @@ from typing import Any
 import litelink
 import pyarrow as pa
 import pytest
-
-import streamcast
-from streamcast import _filter
-from streamcast._codec import NONE, from_greeting
-from streamcast._columns import (
+from streamcast_client import _filter
+from streamcast_client._codec import NONE, from_greeting
+from streamcast_client._columns import (
     Binary,
     Columns,
     Field,
@@ -30,12 +28,14 @@ from streamcast._columns import (
     Struct,
     parse,
 )
-from streamcast._errors import ProtocolError
+from streamcast_client._errors import ProtocolError
+
+import streamcast
 from streamcast._schema import from_arrow, to_arrow
 from tests.test_schema import TRADES
 from tests.test_types import SCHEMA
 
-SOURCE = Path(__file__).parents[1] / "src" / "streamcast"
+SOURCE = Path(__file__).parents[1] / "client" / "src" / "streamcast_client"
 
 # What a client must be able to load without. The broker's dependencies:
 # Arrow and the storage under it, and the web stack.
@@ -297,7 +297,7 @@ def test_every_refusal_keeps_its_message(schema, message):
 def _imports(path: Path) -> list[str]:
     """Every module `path` imports, at any depth — `TYPE_CHECKING` included.
 
-    `from streamcast import _x` names the submodule `streamcast._x`.
+    `from streamcast_client import _x` names its submodule.
     """
     found = []
     for node in ast.walk(ast.parse(path.read_text())):
@@ -306,8 +306,8 @@ def _imports(path: Path) -> list[str]:
 
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             found.append(node.module)
-            if node.module == "streamcast":
-                found += [f"streamcast.{alias.name}" for alias in node.names]
+            if node.module == "streamcast_client":
+                found += [f"streamcast_client.{alias.name}" for alias in node.names]
 
     return found
 
@@ -316,10 +316,13 @@ def test_codec_filter_and_columns_import_no_arrow():
     """What a client compiles its codec and filter from reaches nothing heavy.
 
     The closure over this package's own modules, from `_columns`, `_codec`
-    and `_filter`. The package `__init__` is outside it: it imports the broker,
-    and keeping a client off it is a separate package's job, not this one's.
+    and `_filter`. The complete client package boundary is checked separately.
     """
-    queue = ["streamcast._columns", "streamcast._codec", "streamcast._filter"]
+    queue = [
+        "streamcast_client._columns",
+        "streamcast_client._codec",
+        "streamcast_client._filter",
+    ]
     seen: set[str] = set()
     heavy = []
     while queue:
@@ -328,17 +331,19 @@ def test_codec_filter_and_columns_import_no_arrow():
             continue
 
         seen.add(module)
-        path = SOURCE / f"{module.removeprefix('streamcast.')}.py"
+        path = SOURCE / f"{module.removeprefix('streamcast_client.')}.py"
         for name in _imports(path):
             if (
-                name.startswith("streamcast.")
-                and (SOURCE / f"{name.removeprefix('streamcast.')}.py").exists()
+                name.startswith("streamcast_client.")
+                and (SOURCE / f"{name.removeprefix('streamcast_client.')}.py").exists()
             ):
                 queue.append(name)
             elif name.split(".")[0] in HEAVY:
                 heavy.append(f"{module}: {name}")
 
-    assert "streamcast._errors" in seen, "the walk followed the package's imports"
+    assert "streamcast_client._errors" in seen, (
+        "the walk followed the package's imports"
+    )
     assert not heavy, "\n".join(heavy)
 
 

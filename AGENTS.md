@@ -309,10 +309,19 @@ a sentence the change does not need.
 ## Layout
 
 ```
+client/src/streamcast_client/
+    __init__.py     light public API and distribution version
+    _client.py      socket connector, Subscription, and close code → exception
+    _protocol.py    the shared wire, URLs, greetings and publisher ids
+    _errors.py      the refusal vocabulary and close codes
+    _columns.py     JSON Schema as plain columns, without pyarrow
+    _codec.py       binary and map conversions shared by client and broker
+    _filter.py      filter validation, encoding and predicates
+    _cursor.py      where a consumer keeps the offset it finished with
+    _publish.py     publish, Publication — the producer end, over a socket
+    _metrics.py     OpenTelemetry API instruments, without an SDK
+    _tasks.py       bounded task lifetime and worker coordination
 src/streamcast/
-    _protocol.py    the wire: frames, greeting, refusal codec, subscribe and publish
-                    URLs, and the publisher id they carry
-    _errors.py      the refusal vocabulary and the close codes that carry it
     _stream.py      StreamHandle — offsets, fan-out, the subscribe partition
     _writer.py      the durable append on a writer thread per stream, and group commit
     _dedupe.py      exactly-once publishers: each one's mark, committed with its rows
@@ -328,13 +337,8 @@ src/streamcast/
     _snapshot.py    StreamHandle.snapshot — a stream's history as of one point, anywhere
     _live.py        StreamHandle.live — a snapshot kept current with the broker's rows
     _catchup.py     reading the gap from the published tables when the server will not
-    _cursor.py      where a consumer keeps the offset it finished with
     _remote.py      shipping a consumer's cursor to S3, for recovery on another box
-    _publish.py     publish, Publication — the producer end, over a socket
     _schema.py      JSON Schema <-> Arrow, the layer that keeps pyarrow out of sight
-    _columns.py     JSON Schema read as plain columns, no pyarrow: what the codec
-                    and the filter compile from, at either end of the wire
-    _codec.py       what JSON needs done to binary and map values, in and out
     _maintain.py    the maintainer: five role subprocesses, and the supervisor of each
     _replicate.py   the litestream sidecar: flock-guarded, never two on one db
     _process.py     starting a child the kernel kills with the server
@@ -346,9 +350,8 @@ src/streamcast/
     _asgi.py        the WebSocket transport under that app, behind `Peer`
     _children.py    the maintainer and litestream children, grouped by credentials
     _connect.py     full connect: builds archive recovery and the remote cursor
-    _client.py      socket connector, Subscription, and close code → exception
 ```
 
-`_stream.py` is where the correctness lives and `_broker/`, `_asgi.py` and `_client.py` are
+`_stream.py` is where the correctness lives and `_broker/`, `_asgi.py` and the client’s `_client.py` are
 transport.
 That split is deliberate: every guarantee in the spec is testable without a socket.

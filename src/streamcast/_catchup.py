@@ -44,20 +44,21 @@ from __future__ import annotations
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Final
 
-from streamcast import _filter, _metadata, _schema, _snapshot
-from streamcast._client import Handshake
-from streamcast._columns import parse
-from streamcast._errors import NotReplayable, StreamcastError
+from streamcast_client import _filter
+from streamcast_client._client import Handshake
+from streamcast_client._columns import parse
+from streamcast_client._errors import NotReplayable, StreamcastError
+from streamcast_client._protocol import EARLIEST
+
+from streamcast import _metadata, _schema, _snapshot
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
-from streamcast._protocol import EARLIEST
 from streamcast._published import ReadCache
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from litelink import S3Options
-
-    from streamcast._filter import Predicate, Where
+    from streamcast_client._filter import Predicate, Where
 
 # The `why` values a catch-up can answer. `not_durable`, `empty` and `ahead`
 # are not gaps in the published tables — they are a stream with no log, a log

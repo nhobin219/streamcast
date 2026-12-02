@@ -22,17 +22,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # Explicit histogram boundaries advisory starts at API 1.30. No SDK here:
-    # the embedding application owns providers and exporters.
-    "opentelemetry-api>=1.30.0,<2",
-    # The transport, and the interface this library is shaped after. 14 is the
-    # floor because `websockets.asyncio` is what everything here imports: the
-    # legacy `websockets.server`/`websockets.client` implementation is
-    # deprecated, and the two have different connection objects, so a build
-    # that resolved 12 would import successfully and fail at `serve`. The cap
-    # is because `recv_many` reads a private queue (`_client._arrived`):
-    # raise it once `tests/test_batches.py` passes against the next major.
-    "websockets>=14,<18",
+    "streamcast-client==0.30.3",
     # The durable tier. NOT optional, and that was a real decision: a
     # live-only broker needs nothing from it, and litelink pulls in duckdb,
     # pyarrow and pyiceberg, which is ~124 MB of wheel for a library whose own
@@ -81,13 +71,6 @@ dependencies = [
     # release, and a published streamcast must not resolve one it was never
     # tested against. Each release moves the cap deliberately.
     "litelink>=0.15.1,<0.16",
-    # Serialisation is on the hot path in BOTH directions — every publish
-    # encodes a row, every replayed row re-encodes one — which is what earns
-    # a compiled dependency here. Measured against stdlib `json` on a
-    # six-column trade row: 0.285 us against 5.815 to encode (20.4x) and
-    # 0.386 against 4.989 to decode (12.9x). At stdlib speed the encode would
-    # cost more than the Parquet read it rides on.
-    "msgspec>=0.18",
     # The broker is one FastAPI application (`create_app`), for static
     # streams and managed ones alike, so FastAPI is not optional: there is no
     # broker without it. 0.141.1 is the release the application was built and
@@ -200,7 +183,7 @@ ignore = ["E501"]
 [tool.ruff.format]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "client/tests"]
 # Must be the ini form rather than `addopts`: on pytest 9 the flag only appends
 # to `override_ini`, and `Config.parse` builds `_inicfg` from the command line
 # before injecting `addopts` and never recomputes it — so a typo'd mark
@@ -219,3 +202,9 @@ markers = [
     "interop: runs this build against released streamcast versions from PyPI, each in a virtualenv of its own. Skipped when uv cannot install them from its cache, unless STREAMCAST_REQUIRE_INTEROP is set, which lets it fetch them and fails if it cannot.",
     "slow: drives real fsync volume or a real backlog overflow — wall-clock bound rather than CPU bound. Deselect with -m 'not slow'.",
 ]
+
+[tool.uv.workspace]
+members = ["client"]
+
+[tool.uv.sources]
+streamcast-client = { workspace = true }

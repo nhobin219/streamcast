@@ -19,10 +19,7 @@ import litelink
 import pyarrow as pa
 import pytest
 import websockets
-
-import streamcast
-from streamcast import _dedupe, _metadata, _versions, _writer
-from streamcast._protocol import (
+from streamcast_client._protocol import (
     PUBLISH,
     Publish,
     decode,
@@ -32,6 +29,9 @@ from streamcast._protocol import (
     publish_ack,
     publish_path,
 )
+
+import streamcast
+from streamcast import _dedupe, _metadata, _versions, _writer
 
 from .conftest import SCHEMA, trade
 

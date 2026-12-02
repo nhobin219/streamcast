@@ -25,6 +25,7 @@ import litelink
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from streamcast_client._tasks import reader, thread
 from websockets.asyncio.client import connect as raw_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
@@ -43,7 +44,6 @@ from streamcast._broker import runtime as implementation
 from streamcast._broker.registry import Registry
 from streamcast._children import ChildSpec, build, desired
 from streamcast._replicate import Sidecar
-from streamcast._tasks import reader, thread
 
 from .test_replicate import settle
 

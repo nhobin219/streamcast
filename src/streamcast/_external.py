@@ -17,13 +17,13 @@ from typing import Any, Literal
 
 import msgspec
 from litelink import S3Options
+from streamcast_client._tasks import thread
 
 from streamcast import _plan
 from streamcast._broker.model import ExternalMaintain
 from streamcast._maintain import FLUSHED, ROLES
 from streamcast._spec import Stream
 from streamcast._stream import StreamHandle
-from streamcast._tasks import thread
 
 logger = logging.getLogger(__name__)
 

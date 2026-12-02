@@ -10,9 +10,9 @@ from __future__ import annotations
 import logging
 
 import pytest
+from streamcast_client._cursor import Cursor
 
 import streamcast
-from streamcast._cursor import Cursor
 from streamcast._remote import RemoteCursor, _filesystem
 
 from .conftest import trade

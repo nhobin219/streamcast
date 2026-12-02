@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from streamcast._errors import SequenceGap
+from streamcast_client._errors import SequenceGap
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

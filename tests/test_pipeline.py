@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from streamcast_client._publish import MAX_IN_FLIGHT
 
 import streamcast
-from streamcast._publish import MAX_IN_FLIGHT
 from streamcast._writer import Writer
 
 SCHEMA: dict[str, Any] = {

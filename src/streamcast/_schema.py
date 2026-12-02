@@ -84,13 +84,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 import pyarrow as pa
-
-from streamcast._columns import Binary, Field, Map, Scalar, Struct, parse
+from streamcast_client._columns import Binary, Field, Map, Scalar, Struct, parse
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from streamcast._columns import Kind
+    from streamcast_client._columns import Kind
 
 # `_columns.Kind` to Arrow. The JSON Schema spelling of each width is
 # `_columns`'; this is only what each one is in Arrow.

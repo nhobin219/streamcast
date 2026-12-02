@@ -17,12 +17,13 @@ from typing import TYPE_CHECKING, Any
 import litelink
 import pyarrow as pa
 import pytest
+from streamcast_client import _filter
+from streamcast_client._protocol import decode
 from websockets.exceptions import ConnectionClosedOK
 from websockets.frames import Close
 
 import streamcast
-from streamcast import _filter, _log
-from streamcast._protocol import decode
+from streamcast import _log
 from streamcast._schema import to_arrow
 
 if TYPE_CHECKING:

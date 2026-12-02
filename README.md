@@ -82,9 +82,24 @@ resolves the current metadata from `version-hint.text` with no catalog.
 
 ## Install
 
+For publishing and subscribing, including local file cursors:
+
+```bash
+uv add streamcast-client
+```
+
+Import `streamcast_client`; it depends only on `websockets`, `msgspec` and the
+OpenTelemetry API. It does not install the broker or its storage dependencies.
+
+For a broker, archive catch-up, remote cursors and snapshots:
+
 ```bash
 uv add streamcast
 ```
+
+The full `streamcast` distribution includes the client at exactly the same version
+and re-exports its objects. Its `connect` also supports archive catch-up and remote
+cursors. The examples below use the full install.
 
 ## API
 

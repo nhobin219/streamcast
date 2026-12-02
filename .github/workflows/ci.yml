@@ -145,11 +145,18 @@ jobs:
       # `litelink>=0.4.0` failed with "No solution found" while 0.4.0 was on
       # PyPI and the uncached release workflow resolved it fine.
       #
-      # The job installs one wheel into one throwaway venv, so the cache was
+      # The job installs both wheels into a throwaway venv, so the cache was
       # saving little and hiding the answer to "does a cold box resolve this",
       # which is the question this job exists to ask.
       - uses: astral-sh/setup-uv@v10.3.0
-      - run: uv build --wheel --out-dir dist
+      - run: uv build --all-packages --wheel --out-dir dist
+
+      - name: Test the client wheel without the broker
+        run: |
+          uv venv --python 3.11 /tmp/client-only
+          uv pip install --python /tmp/client-only/bin/python dist/streamcast_client-*.whl pytest pytest-asyncio
+          /tmp/client-only/bin/python -I -c "import importlib.util, streamcast_client; from pathlib import Path; assert importlib.util.find_spec('streamcast') is None; assert importlib.util.find_spec('pyarrow') is None; assert (Path(streamcast_client.__file__).parent / 'py.typed').exists()"
+          /tmp/client-only/bin/python -I -m pytest -c client/pyproject.toml -o asyncio_mode=auto client/tests -q
 
       # Installed into a clean environment and driven end to end, because
       # every packaging defect this could have looks identical from a source

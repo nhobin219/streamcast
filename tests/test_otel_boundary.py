@@ -10,7 +10,8 @@ from pathlib import Path
 
 from packaging.requirements import Requirement
 
-SOURCE = Path(__file__).parents[1] / "src" / "streamcast"
+ROOT = Path(__file__).parents[1]
+SOURCES = (ROOT / "src" / "streamcast", ROOT / "client" / "src" / "streamcast_client")
 FORBIDDEN = (
     "opentelemetry.sdk",
     "opentelemetry.exporter",
@@ -48,8 +49,9 @@ def forbidden_imports(source: str) -> list[tuple[int, str]]:
 
 def test_source_imports_only_the_api():
     violations = [
-        f"{path.relative_to(SOURCE.parent)}:{line}: {name}"
-        for path in sorted(SOURCE.rglob("*.py"))
+        f"{path.relative_to(ROOT)}:{line}: {name}"
+        for source in SOURCES
+        for path in sorted(source.rglob("*.py"))
         for line, name in forbidden_imports(path.read_text())
     ]
     assert not violations, "\n".join(violations)
@@ -77,7 +79,8 @@ def test_fresh_interpreter_imports_no_sdk():
 
 def test_runtime_metadata_requires_api_without_sdk():
     requirements = [
-        Requirement(value) for value in importlib.metadata.requires("streamcast") or []
+        Requirement(value)
+        for value in importlib.metadata.requires("streamcast-client") or []
     ]
     names = {req.name for req in requirements}
     assert "opentelemetry-api" in names

@@ -11,10 +11,10 @@ import asyncio
 import json
 
 import pytest
+import streamcast_client._protocol
 import websockets
 
 import streamcast
-import streamcast._protocol
 from tests.conftest import trade
 from tests.hosting import serve_streams
 
@@ -184,7 +184,7 @@ class TestWebsocketsCompatibility:
         stream = streamcast.StreamHandle("trades", log=log)
         async with serve(stream) as uri, websockets.connect(uri) as raw:
             info = json.loads(await raw.recv())
-            assert info["streamcast"] == streamcast._protocol.VERSION
+            assert info["streamcast"] == streamcast_client._protocol.VERSION
             assert info["stream"] == "trades"
             # Enough to read the stream's history without this server: the
             # hint naming its metadata, a plain copy for clients from before

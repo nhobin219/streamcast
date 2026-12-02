@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import pytest
+from streamcast_client._publish import MAX_IN_FLIGHT
 
 import streamcast
 from streamcast._limits import MAX_BACKLOG, MAX_INBOUND
-from streamcast._publish import MAX_IN_FLIGHT
 from tests.hosting import application
 
 

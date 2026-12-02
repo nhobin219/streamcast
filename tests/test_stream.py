@@ -11,9 +11,9 @@ import litelink
 import pyarrow as pa
 import pytest
 from litelink import OFFSET as COLUMN
+from streamcast_client._protocol import decode, encode
 
 import streamcast
-from streamcast._protocol import decode, encode
 from tests.conftest import SCHEMA, trade
 
 

@@ -17,9 +17,10 @@ from unittest.mock import Mock
 import duckdb
 import pyarrow as pa
 import pytest
+from streamcast_client import _client
 
 import streamcast
-from streamcast import _catchup, _client, _connect, _log, _published, _snapshot
+from streamcast import _catchup, _connect, _log, _published, _snapshot
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
 from streamcast._remote import RemoteCursor
 

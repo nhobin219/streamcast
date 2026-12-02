@@ -36,10 +36,10 @@ from pathlib import Path
 
 import litelink
 import pyarrow as pa
+from streamcast_client._protocol import encode
 
 import streamcast
 from examples._hosting import Listening
-from streamcast._protocol import encode
 from streamcast._subscriber import Subscriber
 
 SCHEMA = pa.schema(

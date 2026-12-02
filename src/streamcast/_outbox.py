@@ -90,18 +90,18 @@ from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any
 
 import msgspec
-from websockets.exceptions import ConnectionClosed
-
-from streamcast._errors import (
+from streamcast_client._errors import (
     AcknowledgedRowsLost,
     CommitFailed,
     Rejected,
     StoreBehindBroker,
     StreamMismatch,
 )
+from streamcast_client._protocol import check_publisher_id, stream_name
+from streamcast_client._publish import MAX_IN_FLIGHT, Publication, publish
+from websockets.exceptions import ConnectionClosed
+
 from streamcast._limits import BACKOFF, POLL_EVERY, SEND_BATCH
-from streamcast._protocol import check_publisher_id, stream_name
-from streamcast._publish import MAX_IN_FLIGHT, Publication, publish
 from streamcast._store import (
     _transient_connection_error,
     _unclassified_connection_error,

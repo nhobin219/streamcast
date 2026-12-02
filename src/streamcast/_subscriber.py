@@ -32,14 +32,16 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Final
 
-from streamcast._errors import Close
+from streamcast_client._errors import Close
+from streamcast_client._protocol import refusal
+
 from streamcast._limits import SUBSCRIBER_YIELD_EVERY
-from streamcast._protocol import refusal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from streamcast._filter import Predicate, Row
+    from streamcast_client._filter import Predicate, Row
+
     from streamcast._transport import Peer
 
 _OVERFLOW: Final = None

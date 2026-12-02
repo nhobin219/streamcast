@@ -15,10 +15,10 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from streamcast_client._protocol import encode
 
 import streamcast
 from streamcast._log import columns
-from streamcast._protocol import encode
 from tests.conftest import trade
 
 

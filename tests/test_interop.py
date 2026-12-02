@@ -33,16 +33,25 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from streamcast_client import _protocol
 
 import streamcast
-from streamcast import _protocol
 
 from . import interop_peer
 from .hosting import serve_streams
 
 PEER = Path(__file__).resolve().parent / "interop_peer.py"
 
-RELEASES = ("0.19.0", "0.20.1", "0.21.1", "0.22.0", "0.27.0")
+RELEASES = (
+    "0.19.0",
+    "0.20.1",
+    "0.21.1",
+    "0.22.0",
+    "0.27.0",
+    "0.30.1",
+    "0.30.2",
+    "0.30.3",
+)
 """Releases this build may meet during a rolling upgrade (CHANGELOG, 0.20.1).
 
 0.20.0 is not here: it reads only protocol 5, so it refuses this build's

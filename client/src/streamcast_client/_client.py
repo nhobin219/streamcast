@@ -43,10 +43,10 @@ from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed
 
-from streamcast import _filter
-from streamcast._codec import from_greeting
-from streamcast._cursor import Cursor
-from streamcast._errors import (
+from streamcast_client import _filter
+from streamcast_client._codec import from_greeting
+from streamcast_client._cursor import Cursor
+from streamcast_client._errors import (
     Close,
     ExactlyOnceUnavailable,
     NotReplayable,
@@ -57,7 +57,7 @@ from streamcast._errors import (
     Superseded,
     TooSlow,
 )
-from streamcast._protocol import (
+from streamcast_client._protocol import (
     Greeting,
     decode,
     parse_greeting,
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Self
 
-    from streamcast._filter import Where
+    from streamcast_client._filter import Where
 
 Row = tuple[int | None, int | None, dict[str, object]]
 """`(offset, ts, row)`, as `recv` returns it."""

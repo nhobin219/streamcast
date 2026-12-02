@@ -141,7 +141,8 @@ will be asked to fix the spec, because a document that lies is worse than a miss
 
 Branch from `main`, keep the PR to one thread of work, and make sure `just check` is
 green before pushing — CI runs the same gates on Python 3.11 and 3.14 plus a packaging
-job that installs the wheel into a clean environment and runs a stream through it.
+job that builds both distributions, tests the client wheel without the broker, and
+installs both wheels into a clean environment to run a stream through them.
 `CI success` is the required check.
 
 Say what you changed and why in the description. If you found something on the way that

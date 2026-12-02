@@ -17,11 +17,11 @@ from typing import Any
 import pyarrow as pa
 import pytest
 import websockets
+from streamcast_client._codec import compile_codec
+from streamcast_client._columns import parse
 
 import streamcast
 from streamcast import _log, _metadata, _schema
-from streamcast._codec import compile_codec
-from streamcast._columns import parse
 
 SCHEMA: dict[str, Any] = {
     "type": "object",

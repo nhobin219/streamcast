@@ -12,10 +12,10 @@ from typing import Any
 
 import litelink
 import pytest
+from streamcast_client._errors import Unavailable
 
 import streamcast
 from streamcast import _dedupe, _outbox
-from streamcast._errors import Unavailable
 from tests.hosting import serve_streams
 
 from .conftest import SCHEMA, trade

@@ -13,9 +13,9 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from streamcast_client._filter import compile_where, validate
 
 import streamcast
-from streamcast._filter import compile_where, validate
 
 SCHEMA = {
     "type": "object",

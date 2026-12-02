@@ -57,11 +57,11 @@ from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
-from streamcast._client import _refusal
-from streamcast._codec import from_greeting
-from streamcast._errors import ExactlyOnceUnavailable, ProtocolError
-from streamcast._metrics import PUBLISH_LAG
-from streamcast._protocol import (
+from streamcast_client._client import _refusal
+from streamcast_client._codec import from_greeting
+from streamcast_client._errors import ExactlyOnceUnavailable, ProtocolError
+from streamcast_client._metrics import PUBLISH_LAG
+from streamcast_client._protocol import (
     Greeting,
     check_publisher_id,
     encode_publish,

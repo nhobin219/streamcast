@@ -5,9 +5,9 @@ from __future__ import annotations
 import inspect
 
 import pytest
+from streamcast_client import _client
 
 import streamcast
-from streamcast import _client
 from streamcast._catchup import CATCH_UP_RETRIES
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
 from streamcast._remote import UPLOAD_EVERY
