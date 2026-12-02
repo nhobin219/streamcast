@@ -62,9 +62,9 @@ test-fast *args:
 # All pre-push gates. Mirrors CI, so a green `just check` should mean a green PR.
 check: lint format-check typecheck test
 
-# Build the wheel + sdist into dist/
+# Build both distributions (wheel + sdist) into dist/
 build:
-    uv build
+    uv build --all-packages
 
 # WAL replication needs somewhere to ship to. `wal_replication` is opt-in on a
 # log and the tests that exercise it SKIP without an endpoint — which is how

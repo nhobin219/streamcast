@@ -16,10 +16,10 @@ from typing import Any
 
 import litelink
 import pytest
+from streamcast_client._protocol import VERSION, parse_greeting
 
 import streamcast
 from streamcast import _metadata
-from streamcast._protocol import VERSION, parse_greeting
 
 SCHEMA: dict[str, Any] = {
     "type": "object",

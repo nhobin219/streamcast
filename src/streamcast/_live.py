@@ -47,10 +47,10 @@ import contextlib
 from typing import TYPE_CHECKING, Any, Final
 
 import pyarrow as pa
+from streamcast_client._errors import NotReplayable, TooSlow
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from streamcast import _connect, _log, _snapshot
-from streamcast._errors import NotReplayable, TooSlow
 from streamcast._limits import MAX_TAIL, PAGE_BYTES, PAGE_ROWS, pages
 from streamcast._published import BATCH, DEFAULT_CACHE, ReadCache
 
@@ -58,9 +58,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from litelink import S3Options
+    from streamcast_client._protocol import Greeting
 
     from streamcast import _manifest
-    from streamcast._protocol import Greeting
 
 REBASE_EVERY: Final = 10.0
 """Seconds between rebases: how long a published row is also held in memory."""

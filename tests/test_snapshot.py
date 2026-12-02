@@ -19,15 +19,14 @@ from unittest.mock import Mock
 import litelink
 import pyarrow as pa
 import pytest
+from streamcast_client import _client, _protocol
 
 import streamcast
 from streamcast import (
     LATEST,
     SnapshotUnavailable,
-    _client,
     _manifest,
     _metadata,
-    _protocol,
     _published,
     _snapshot,
     _versions,

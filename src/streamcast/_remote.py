@@ -43,7 +43,7 @@ import pyarrow.fs as pafs
 from litelink import S3Options
 
 if TYPE_CHECKING:
-    from streamcast._cursor import Cursor
+    from streamcast_client._cursor import Cursor
 
 log: Final = logging.getLogger("streamcast.cursor")
 

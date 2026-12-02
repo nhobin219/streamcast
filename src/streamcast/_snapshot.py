@@ -46,19 +46,10 @@ from typing import TYPE_CHECKING, Any, Final
 import pyarrow as pa
 import pyarrow.parquet as pq
 from litelink import S3Options
+from streamcast_client import _client, _protocol
+from streamcast_client._errors import NotReplayable, StreamcastError
 
-from streamcast import (
-    _client,
-    _limits,
-    _log,
-    _manifest,
-    _protocol,
-    _published,
-    _remote,
-    _schema,
-    _versions,
-)
-from streamcast._errors import NotReplayable, StreamcastError
+from streamcast import _limits, _log, _manifest, _published, _remote, _schema, _versions
 from streamcast._limits import MAX_TAIL, PAGE_BYTES, PAGE_ROWS
 from streamcast._metadata import Metadata
 from streamcast._published import DEFAULT_CACHE, ReadCache

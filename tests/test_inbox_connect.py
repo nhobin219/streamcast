@@ -6,9 +6,10 @@ import inspect
 from unittest.mock import Mock
 
 import pytest
+from streamcast_client import _client
 
 import streamcast
-from streamcast import _client, _connect
+from streamcast import _connect
 from streamcast._catchup import CATCH_UP_RETRIES, CatchUp
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS
 from streamcast._remote import UPLOAD_EVERY, RemoteCursor

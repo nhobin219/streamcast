@@ -45,6 +45,32 @@ subscribers. There is no middle setting: without context takeover — the varian
 would let one compressed frame be shared across connections — the same frames compress
 1.1×.
 
+## Install
+
+`uv add streamcast-client` installs the light `streamcast_client` package for
+`publish`, `Publication`, `PublisherMark`, `connect`, `Subscription`, `Cursor`,
+`Greeting`, `EARLIEST` and the wire errors. It uses `websockets`, `msgspec` and
+`opentelemetry-api`; it needs no broker or storage libraries.
+
+```python
+import streamcast_client
+
+streamcast_client.connect(uri, *, offset=..., cursor=None, where=None,
+                          compression=None, **kwargs)
+```
+
+The omitted `offset` reads the cursor if supplied; `offset=None` explicitly takes
+the live stream. Transport keywords such as `additional_headers` pass through to
+`websockets`. Subscription, publish, filter and local cursor behavior follow the
+reference below. Archive and remote cursor keywords raise `TypeError` at the call.
+
+`uv add streamcast` installs the full package, including an exact pin on the client
+at the same version because the two share private wire modules. `streamcast`
+re-exports the same client objects; its `connect` additionally supports catch-up,
+remote cursors and their options. Broker, snapshot, inbox and outbox APIs require
+this full install. The two distributions release in lockstep with one tag and
+one changelog; wire compatibility remains governed by the protocol version.
+
 ## `StreamHandle`
 
 ```python

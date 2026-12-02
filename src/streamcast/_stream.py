@@ -47,12 +47,36 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 import litelink
 import pyarrow as pa
 from pydantic import TypeAdapter
+from streamcast_client import _filter
+from streamcast_client._codec import compile_codec
+from streamcast_client._columns import Columns, parse
+from streamcast_client._errors import (
+    Close,
+    IngestFailed,
+    NotReplayable,
+    ProtocolError,
+    SequenceGap,
+    StreamRetired,
+    Unavailable,
+)
+from streamcast_client._protocol import (
+    EARLIEST,
+    decode,
+    decode_publish,
+    decode_publish_seq,
+    encode,
+    greeting,
+    publish_ack,
+    publish_error,
+    refusal,
+)
+from streamcast_client._publish import MAX_IN_FLIGHT
+from streamcast_client._tasks import join, thread
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import CloseCode
 
 from streamcast import (
     _dedupe,
-    _filter,
     _ingest,
     _live,
     _log,
@@ -63,17 +87,6 @@ from streamcast import (
     _snapshot,
     _spill,
     _versions,
-)
-from streamcast._codec import compile_codec
-from streamcast._columns import Columns, parse
-from streamcast._errors import (
-    Close,
-    IngestFailed,
-    NotReplayable,
-    ProtocolError,
-    SequenceGap,
-    StreamRetired,
-    Unavailable,
 )
 from streamcast._limits import (
     DEDUPE_WINDOW,
@@ -86,23 +99,10 @@ from streamcast._limits import (
     PAGE_ROWS,
     SUBSCRIBER_YIELD_EVERY,
 )
-from streamcast._protocol import (
-    EARLIEST,
-    decode,
-    decode_publish,
-    decode_publish_seq,
-    encode,
-    greeting,
-    publish_ack,
-    publish_error,
-    refusal,
-)
-from streamcast._publish import MAX_IN_FLIGHT
 from streamcast._published import BATCH, ReadCache
 from streamcast._spec import NAME, Initialization, Stream, StreamSpec
 from streamcast._stats import Stats
 from streamcast._subscriber import Subscriber
-from streamcast._tasks import join, thread
 from streamcast._writer import Job, Writer
 
 if TYPE_CHECKING:
@@ -118,8 +118,8 @@ if TYPE_CHECKING:
         TierStatistics,
         WriteHandle,
     )
+    from streamcast_client._filter import Predicate, Where
 
-    from streamcast._filter import Predicate, Where
     from streamcast._transport import Peer
 
 

@@ -11,9 +11,8 @@ from __future__ import annotations
 import json
 
 import pytest
-
-from streamcast._errors import Close, ProtocolError
-from streamcast._protocol import (
+from streamcast_client._errors import Close, ProtocolError
+from streamcast_client._protocol import (
     CLOSE_REASON_LIMIT,
     EARLIEST,
     decode,

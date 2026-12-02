@@ -13,13 +13,8 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
-from websockets.frames import Close
-from websockets.frames import Close as CloseFrame
-
-import streamcast
-from streamcast._client import _refusal
-from streamcast._protocol import (
+from streamcast_client._client import _refusal
+from streamcast_client._protocol import (
     greeting,
     parse_greeting,
     parse_publish_reply,
@@ -27,6 +22,11 @@ from streamcast._protocol import (
     publish_path,
     refusal,
 )
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
+from websockets.frames import Close
+from websockets.frames import Close as CloseFrame
+
+import streamcast
 
 from .conftest import SCHEMA, trade
 

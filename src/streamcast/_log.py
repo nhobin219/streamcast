@@ -57,20 +57,19 @@ import pyarrow.compute as pc
 # column that is not there. It is NOT what goes on the wire — see
 # `_protocol.OFFSET`, which this module aliases it to.
 from litelink import OFFSET as COLUMN
+from streamcast_client._errors import NotReplayable
+from streamcast_client._protocol import encode_projected as _encode_projected
+from streamcast_client._tasks import reader as scan_reader
+from streamcast_client._tasks import thread
 
 from streamcast import _schema
-from streamcast._errors import NotReplayable
 from streamcast._limits import REPLAY_PAGE_BYTES
-from streamcast._protocol import encode_projected as _encode_projected
-from streamcast._tasks import reader as scan_reader
-from streamcast._tasks import thread
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 
     from litelink import LogHandle
-
-    from streamcast._filter import Predicate
+    from streamcast_client._filter import Predicate
 
 
 class Readable(Protocol):

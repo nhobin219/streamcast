@@ -11,10 +11,11 @@ import pytest
 from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from streamcast_client import _metrics, _publish
+from streamcast_client._protocol import greeting, parse_greeting
 
 import streamcast
-from streamcast import _metrics, _outbox, _publish
-from streamcast._protocol import greeting, parse_greeting
+from streamcast import _outbox
 
 from .conftest import trade
 

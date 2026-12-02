@@ -16,14 +16,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from streamcast_client._client import Subscription, _arrived
+from streamcast_client._errors import Close
+from streamcast_client._protocol import (
+    encode_projected,
+    greeting,
+    parse_greeting,
+    refusal,
+)
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close as CloseFrame
 from websockets.frames import Frame, Opcode
 
 import streamcast
-from streamcast._client import Subscription, _arrived
-from streamcast._errors import Close
-from streamcast._protocol import encode_projected, greeting, parse_greeting, refusal
 
 SCHEMA = {
     "type": "object",

@@ -51,8 +51,8 @@ from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import msgspec
 
-from streamcast import _filter
-from streamcast._errors import CommitFailed, ProtocolError, Rejected, SequenceGap
+from streamcast_client import _filter
+from streamcast_client._errors import CommitFailed, ProtocolError, Rejected, SequenceGap
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

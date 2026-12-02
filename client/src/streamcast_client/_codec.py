@@ -36,7 +36,16 @@ import binascii
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from streamcast._columns import Binary, Columns, Field, List, Map, Struct, Type, parse
+from streamcast_client._columns import (
+    Binary,
+    Columns,
+    Field,
+    List,
+    Map,
+    Struct,
+    Type,
+    parse,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

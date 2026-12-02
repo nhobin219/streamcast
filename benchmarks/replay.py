@@ -35,10 +35,10 @@ from pathlib import Path
 import litelink
 import pyarrow as pa
 from litelink import OFFSET as COLUMN
+from streamcast_client._protocol import encode_projected
 
 import streamcast
 from streamcast._log import STAMP, _next_batch, columns, replay, with_system
-from streamcast._protocol import encode_projected
 
 SCHEMA = pa.schema(
     [

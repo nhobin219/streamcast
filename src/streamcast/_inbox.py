@@ -68,22 +68,23 @@ import time
 from typing import TYPE_CHECKING, Any, Self
 
 import msgspec
+from streamcast_client._client import _arrived
+from streamcast_client._errors import StreamMismatch, TooSlow
+from streamcast_client._protocol import stream_name
+from streamcast_client._tasks import join
 from websockets.exceptions import ConnectionClosed
 
-from streamcast._client import _arrived
 from streamcast._connect import connect
-from streamcast._errors import StreamMismatch, TooSlow
 from streamcast._limits import BACKOFF, INBOX_MAX_BYTES, INBOX_RESUME_AT, POLL_EVERY
-from streamcast._protocol import stream_name
 from streamcast._store import sql
-from streamcast._tasks import join
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
     from types import TracebackType
 
-    from streamcast._client import Subscription
+    from streamcast_client._client import Subscription
+
     from streamcast._store import Store, Transaction
 
 _ENCODE = msgspec.json.Encoder()

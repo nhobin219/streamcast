@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 import litelink
 from pydantic import ValidationError
+from streamcast_client._errors import Unavailable
+from streamcast_client._tasks import join, thread
 
 from streamcast import _log, _metadata, _spill
 from streamcast._broker.model import (
@@ -32,13 +34,11 @@ from streamcast._children import (
     desired,
     warn_unreplicated,
 )
-from streamcast._errors import Unavailable
 from streamcast._external import External
 from streamcast._inspect import startup_report
 from streamcast._maintain import ROLES, Maintain, Supervisor, stop
 from streamcast._spec import Initialization, Maintenance, Storage, Stream, StreamSpec
 from streamcast._stream import StreamHandle
-from streamcast._tasks import join, thread
 
 if TYPE_CHECKING:
     from streamcast._application import Opening

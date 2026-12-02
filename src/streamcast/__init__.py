@@ -45,9 +45,36 @@ the broker; `StreamHandle.live` keeps a view current. `docs/API.md` is the call
 reference; `docs/SPEC.md` records the wire and ordering invariants.
 """
 
-from importlib.metadata import PackageNotFoundError, version
-
 from litelink import S3Options
+from streamcast_client import (
+    EARLIEST,
+    AcknowledgedRowsLost,
+    Close,
+    CommitFailed,
+    Cursor,
+    ExactlyOnceUnavailable,
+    Greeting,
+    IngestFailed,
+    NotReplayable,
+    ProtocolError,
+    Publication,
+    PublisherMark,
+    Rejected,
+    SequenceGap,
+    StoreBehindBroker,
+    StreamcastError,
+    StreamMismatch,
+    StreamNotFound,
+    StreamRetired,
+    Subscription,
+    Superseded,
+    TooSlow,
+    __version__,
+    publish,
+)
+from streamcast_client import (
+    Unavailable as Unavailable,
+)
 
 from streamcast._application import create_app, initialize_registry
 from streamcast._broker.model import (
@@ -58,27 +85,7 @@ from streamcast._broker.model import (
 )
 from streamcast._broker.upgrade import upgrade_registry
 from streamcast._catchup import CatchUpUnavailable
-from streamcast._client import Subscription
 from streamcast._connect import connect
-from streamcast._cursor import Cursor
-from streamcast._errors import (
-    AcknowledgedRowsLost,
-    Close,
-    CommitFailed,
-    ExactlyOnceUnavailable,
-    IngestFailed,
-    NotReplayable,
-    ProtocolError,
-    Rejected,
-    SequenceGap,
-    StoreBehindBroker,
-    StreamcastError,
-    StreamMismatch,
-    StreamNotFound,
-    StreamRetired,
-    Superseded,
-    TooSlow,
-)
 from streamcast._inbox import Inbox, inbox
 from streamcast._limits import (
     DEDUPE_WINDOW,
@@ -94,8 +101,6 @@ from streamcast._limits import (
 from streamcast._live import Live
 from streamcast._maintain import Maintain
 from streamcast._outbox import Outbox, outbox
-from streamcast._protocol import EARLIEST, Greeting, PublisherMark
-from streamcast._publish import Publication, publish
 from streamcast._schema import from_arrow, to_arrow
 from streamcast._snapshot import LATEST, Reader, Snapshot, SnapshotUnavailable
 from streamcast._spec import Maintenance, Storage, Stream, StreamSpec
@@ -103,11 +108,6 @@ from streamcast._stats import Stats
 from streamcast._store import PostgresStore, SqliteStore, Store, Transaction, store_ddl
 from streamcast._stream import StreamHandle
 from streamcast._token_auth import TokenFileAccess
-
-try:
-    __version__ = version("streamcast")
-except PackageNotFoundError:  # a source tree that was never installed
-    __version__ = "0.0.0"
 
 __all__ = [
     "DEDUPE_WINDOW",

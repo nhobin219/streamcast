@@ -9,10 +9,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from litelink import S3Options
+from streamcast_client._client import _UNSET, Connector
+from streamcast_client._cursor import Cursor
 
 from streamcast._catchup import CATCH_UP_RETRIES, CatchUp
-from streamcast._client import _UNSET, Connector
-from streamcast._cursor import Cursor
 from streamcast._limits import PAGE_BYTES, PAGE_ROWS, pages
 from streamcast._published import check_memory_limit
 from streamcast._remote import UPLOAD_EVERY, RemoteCursor
@@ -20,7 +20,7 @@ from streamcast._remote import UPLOAD_EVERY, RemoteCursor
 if TYPE_CHECKING:
     from os import PathLike
 
-    from streamcast._filter import Where
+    from streamcast_client._filter import Where
 
 
 class connect(Connector):  # noqa: N801 — mirrors `websockets.connect`

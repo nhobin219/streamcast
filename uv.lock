@@ -2,6 +2,12 @@ version = 1
 revision = 5
 requires-python = ">=3.11, <3.15"
 
+[manifest]
+members = [
+    "streamcast",
+    "streamcast-client",
+]
+
 [[package]]
 name = "aiobotocore"
 version = "3.9.1"
@@ -2099,11 +2105,9 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "litelink" },
-    { name = "msgspec" },
-    { name = "opentelemetry-api" },
     { name = "pydantic" },
+    { name = "streamcast-client" },
     { name = "uvicorn" },
-    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -2132,12 +2136,10 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.141.1" },
     { name = "litelink", specifier = ">=0.15.1,<0.16" },
-    { name = "msgspec", specifier = ">=0.18" },
-    { name = "opentelemetry-api", specifier = ">=1.30.0,<2" },
     { name = "psycopg", marker = "extra == 'postgres'", specifier = ">=3.1" },
     { name = "pydantic", specifier = ">=2.11" },
+    { name = "streamcast-client", editable = "client" },
     { name = "uvicorn", specifier = ">=0.54" },
-    { name = "websockets", specifier = ">=14,<18" },
 ]
 provides-extras = ["postgres"]
 
@@ -2156,6 +2158,23 @@ dev = [
     { name = "ruff", specifier = ">=0.15.0" },
     { name = "s3fs", specifier = ">=2024.6.0" },
     { name = "ty", specifier = ">=0.0.15" },
+]
+
+[[package]]
+name = "streamcast-client"
+version = "0.30.3"
+source = { editable = "client" }
+dependencies = [
+    { name = "msgspec" },
+    { name = "opentelemetry-api" },
+    { name = "websockets" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "msgspec", specifier = ">=0.18" },
+    { name = "opentelemetry-api", specifier = ">=1.30.0,<2" },
+    { name = "websockets", specifier = ">=14,<18" },
 ]
 
 [[package]]

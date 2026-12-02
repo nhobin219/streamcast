@@ -21,8 +21,9 @@ import inspect
 from pathlib import Path
 
 import pytest
+from streamcast_client import _protocol
 
-from streamcast import _log, _protocol, _stream, _subscriber
+from streamcast import _log, _stream, _subscriber
 from streamcast import _log as log_module
 
 
@@ -258,7 +259,12 @@ def test_no_initialiser_builds_its_own_collaborators():
     `__init__` always looks like one less call at the call site.
     """
     offenders = []
-    for path in sorted(Path("src/streamcast").glob("*.py")):
+    for path in sorted(
+        [
+            *Path("src/streamcast").glob("*.py"),
+            *Path("client/src/streamcast_client").glob("*.py"),
+        ]
+    ):
         tree = ast.parse(path.read_text())
         for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
             for fn in cls.body:

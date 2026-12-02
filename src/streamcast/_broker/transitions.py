@@ -8,11 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from streamcast_client._tasks import thread
+
 from streamcast import _metadata, _replicate
 from streamcast._process import popen
 from streamcast._spec import Storage, Stream, StreamSpec
 from streamcast._stream import StreamHandle
-from streamcast._tasks import thread
 
 
 async def storage_worker(call: Callable[[], Any]) -> Any:

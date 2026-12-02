@@ -36,9 +36,9 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from streamcast._codec import decode_value
-from streamcast._columns import Binary, Columns, List, Map, Struct
-from streamcast._errors import ProtocolError
+from streamcast_client._codec import decode_value
+from streamcast_client._columns import Binary, Columns, List, Map, Struct
+from streamcast_client._errors import ProtocolError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

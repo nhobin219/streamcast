@@ -9,6 +9,30 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## Unreleased
 
+### Added
+
+- **New distribution, planned for 0.31.0:** `streamcast-client` provides publish,
+  subscribe, local file cursors and wire errors as `streamcast_client`, with only
+  `websockets`, `msgspec` and `opentelemetry-api`. `streamcast` includes it at an
+  exact matching version and re-exports the same objects; its full `connect`
+  retains archive catch-up and remote cursors. Public `streamcast` APIs and wire
+  frames are unchanged; private client modules move to `streamcast_client`.
+  Both distributions remain at 0.30.3 here until the release bump.
+- **Measured install cost:** in one session on linux-aarch64, CPython 3.13.18,
+  uv 0.13.1, with fresh venvs and index-resolved dependencies, the client wheel
+  is **63,968 bytes**. Its five-distribution installed set occupies **2.20 MB**
+  (2,199,359 bytes), versus **474.86 MB** (474,861,378 bytes, 45 distributions)
+  for published `streamcast==0.30.3`. Fresh isolated interpreter imports, dropping
+  the first cold run and taking the median of six warm runs, take **54.04 ms**
+  for `streamcast_client` versus **423.88 ms** for published `streamcast`.
+  The full install from this branch's two wheels occupies **474.88 MB**
+  (46 distributions) and imports in **425.74 ms**. Sizes sum file lengths in
+  `site-packages` before importing, excluding the venv interpreter; MB is decimal.
+- **Interop:** the matrix includes 0.30.1, 0.30.2 and 0.30.3 brokers and clients.
+  Client-only socket tests cover binary publishing, acknowledgements, subscription
+  offsets, filters, headers, greeting frontiers and replay refusal details.
+
+
 ### Changed
 
 - The socket connector takes archive recovery and the remote cursor through
