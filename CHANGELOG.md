@@ -7,17 +7,20 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
-## Unreleased
+## 0.31.0 — 2026-12-02
 
 ### Added
 
-- **New distribution, planned for 0.31.0:** `streamcast-client` provides publish,
+- **New distribution:** `streamcast-client` provides publish,
   subscribe, local file cursors and wire errors as `streamcast_client`, with only
   `websockets`, `msgspec` and `opentelemetry-api`. `streamcast` includes it at an
   exact matching version and re-exports the same objects; its full `connect`
   retains archive catch-up and remote cursors. Public `streamcast` APIs and wire
-  frames are unchanged; private client modules move to `streamcast_client`.
-  Both distributions remain at 0.30.3 here until the release bump.
+  frames are unchanged. The socket connector, publisher, local cursor, wire,
+  codec, column parser, filters, errors, metrics and task helpers move to
+  `streamcast_client`; archive access and the broker stay in `streamcast`.
+  Existing users need no changes: `pip install streamcast` still installs the
+  broker, both CLI commands and the full public API.
 - **Measured install cost:** in one session on linux-aarch64, CPython 3.13.18,
   uv 0.13.1, with fresh venvs and index-resolved dependencies, the client wheel
   is **63,968 bytes**. Its five-distribution installed set occupies **2.20 MB**
@@ -25,7 +28,7 @@ there was nothing to have changed from. Everything above it is ordinary.
   for published `streamcast==0.30.3`. Fresh isolated interpreter imports, dropping
   the first cold run and taking the median of six warm runs, take **54.04 ms**
   for `streamcast_client` versus **423.88 ms** for published `streamcast`.
-  The full install from this branch's two wheels occupies **474.88 MB**
+  The full install measured from #277's two wheels occupies **474.88 MB**
   (46 distributions) and imports in **425.74 ms**. Sizes sum file lengths in
   `site-packages` before importing, excluding the venv interpreter; MB is decimal.
 - **Interop:** the matrix includes 0.30.1, 0.30.2 and 0.30.3 brokers and clients.
@@ -45,8 +48,8 @@ there was nothing to have changed from. Everything above it is ordinary.
   protocols, so publish and subscribe modules reach no heavy dependency.
   `streamcast.connect` keeps every keyword, default and eager validation,
   including catch-up's `page_bytes` and `page_rows`. The shared publish window
-  default lives beside the publisher. This prepares the light client boundary
-  for 0.31.0 without changing the full public API or the wire.
+  default lives beside the publisher. The light client boundary changes neither
+  the full public API nor the wire.
   The database inbox also uses the full connector, preserving catch-up,
   archive page budgets and remote-cursor options on startup and reconnect.
 

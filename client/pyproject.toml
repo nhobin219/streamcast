@@ -1,6 +1,6 @@
 [project]
 name = "streamcast-client"
-version = "0.30.3"
+version = "0.31.0"
 description = "Publish and subscribe to streamcast over WebSockets without broker dependencies."
 readme = "README.md"
 license = "Apache-2.0"
