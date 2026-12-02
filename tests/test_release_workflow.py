@@ -1,4 +1,4 @@
-"""Exercise release shell steps offline; no image or chart is published."""
+"""Exercise release guards and shell steps offline; nothing is published."""
 
 import json
 import subprocess
@@ -25,6 +25,7 @@ def _step(job, name):
 def _run(tmp_path, job, name, responses, tag="v0.30.0"):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
     calls = tmp_path / "calls.jsonl"
     calls.touch()
     for tool, answers in responses.items():
@@ -60,6 +61,125 @@ def _run(tmp_path, job, name, responses, tag="v0.30.0"):
     )
     trace = [json.loads(line) for line in calls.read_text().splitlines()]
     return result, [(Path(args[0]).name, args[1:]) for args in trace]
+
+
+@pytest.mark.parametrize(
+    ("root", "client", "pin", "success"),
+    [
+        ("0.31.0", "0.31.0", "==0.31.0", True),
+        ("0.30.3", "0.31.0", "==0.31.0", False),
+        ("0.31.0", "0.30.3", "==0.31.0", False),
+        ("0.31.0", "0.31.0", "==0.30.3", False),
+        ("0.31.0", "0.31.0", ">=0.31.0", False),
+    ],
+)
+def test_both_versions_must_match_the_tag(tmp_path, root, client, pin, success):
+    name = "Tag matches both packaged versions and the client pin"
+    steps = _workflow()["jobs"]["build"]["steps"]
+    assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\ndependencies = ["streamcast-client{pin}"]\n'
+    )
+    result, _ = _run(
+        tmp_path,
+        "build",
+        name,
+        {
+            "uv": [
+                (["version", "--short", "--package", "streamcast-client"], client, 0),
+                (["version", "--short"], root, 0),
+            ]
+        },
+        tag="v0.31.0",
+    )
+    assert (result.returncode == 0) == success, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("sources", "client_sources", "success"),
+    [
+        ("streamcast-client = { workspace = true }", "", True),
+        (
+            'streamcast-client = { workspace = true }\nlitelink = { path = "../litelink" }',
+            "",
+            False,
+        ),
+        (
+            'streamcast-client = { workspace = true }\nlitelink = { git = "https://example.com/litelink" }',
+            "",
+            False,
+        ),
+        ('streamcast-client = { path = "client" }', "", False),
+        ("streamcast-client = { workspace = true, editable = true }", "", False),
+        ("streamcast-client = { workspace = false }", "", False),
+        ("", "", False),
+        (
+            "streamcast-client = { workspace = true }",
+            'msgspec = { path = "../msgspec" }',
+            False,
+        ),
+    ],
+)
+def test_only_the_workspace_source_is_allowed(
+    tmp_path, sources, client_sources, success
+):
+    name = "Only the client workspace source is allowed"
+    steps = _workflow()["jobs"]["build"]["steps"]
+    assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
+    (tmp_path / "pyproject.toml").write_text(f"[tool.uv.sources]\n{sources}\n")
+    (tmp_path / "client").mkdir()
+    (tmp_path / "client/pyproject.toml").write_text(
+        f"[tool.uv.sources]\n{client_sources}\n"
+    )
+    result, _ = _run(tmp_path, "build", name, {})
+    assert (result.returncode == 0) == success, result.stderr
+
+
+def test_the_client_publishes_before_streamcast(tmp_path):
+    jobs = _workflow()["jobs"]
+    assert jobs["smoke"]["needs"] == "build"
+    assert jobs["publish"]["needs"] == "smoke"
+    steps = jobs["publish"]["steps"]
+    uploads = [s for s in steps if "pypi-publish" in s.get("uses", "")]
+    assert [s["name"] for s in uploads] == [
+        "Publish streamcast-client",
+        "Publish streamcast",
+    ]
+    staging = _step("publish", "Separate the distributions for ordered uploads")
+    assert steps.index(staging) < steps.index(uploads[0])
+    for step in [jobs["publish"], *steps]:
+        assert "if" not in step
+        assert "continue-on-error" not in step
+
+    # Run the actual partition command on both wheel and sdist names. The two
+    # action inputs must point at disjoint, complete artifact sets.
+    artifacts = {
+        "packages/client/": {
+            "streamcast_client-0.31.0-py3-none-any.whl",
+            "streamcast_client-0.31.0.tar.gz",
+        },
+        "packages/streamcast/": {
+            "streamcast-0.31.0-py3-none-any.whl",
+            "streamcast-0.31.0.tar.gz",
+        },
+    }
+    (tmp_path / "dist").mkdir()
+    for names in artifacts.values():
+        for name in names:
+            (tmp_path / "dist" / name).touch()
+
+    result, _ = _run(tmp_path, "publish", staging["name"], {})
+    assert result.returncode == 0, result.stderr
+    for upload, directory in zip(uploads, artifacts, strict=True):
+        assert upload["with"] == {
+            "packages-dir": directory,
+            "skip-existing": "true",
+        }
+        assert {p.name for p in (tmp_path / directory).iterdir()} == artifacts[
+            directory
+        ]
+
+    assert not list((tmp_path / "dist").iterdir())
 
 
 def test_publication_keeps_the_tag_and_approval_gates():

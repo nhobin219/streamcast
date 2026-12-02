@@ -42,8 +42,10 @@ uv cache clean litelink
 uv sync --reinstall-package litelink
 ```
 
-A release refuses a tree that still has `[tool.uv.sources]`: remove both tables and raise
-the floor once the litelink release is on PyPI.
+A release allows only `streamcast-client = { workspace = true }` in the root's
+`[tool.uv.sources]`, to build both distributions together. Remove temporary sources
+and extra build variables and raise the floor once the litelink release is on PyPI;
+the client project carries no source overrides.
 
 ## Commits
 
