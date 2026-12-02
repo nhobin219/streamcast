@@ -19,13 +19,10 @@ logged, forwarded or appended to another stream whole. It is not a blob to
 parse either: the server's table is typed, so the parsing happened once at the
 publisher rather than once per subscriber.
 
-**Resuming is three keywords, because otherwise every consumer writes the same
-loop.** `cursor=` keeps the last handled offset on disk and resumes one above
-it; `cursor_uri=` ships that integer to object storage, so a consumer whose
-machine is gone can resume on another; `catch_up=True` reads the gap from the
-stream's published tables when the consumer has fallen past what the server
-will replay, then picks the socket up where they ended. `_cursor`, `_remote` and
-`_catchup` are where each is argued.
+**The local cursor and socket need no archive reader.** `cursor=` keeps the
+last handled offset on disk and resumes one above it. Recovery from published
+tables and a remote cursor are injected through protocols by the full
+`streamcast.connect` in `_connect`.
 
 **The second deviation is that there is no `send`.** A subscription is
 read-only, and rather than carrying a `send` that raises, it does not have
@@ -38,20 +35,15 @@ process; a remote publisher is an open question, not an omission (`docs/SPEC.md`
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Final, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from litelink import S3Options
+from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from streamcast import _filter
-from streamcast._catchup import (
-    CATCH_UP_RETRIES,
-    RECOVERABLE,
-    Catcher,
-    nowhere_to_read,
-)
 from streamcast._codec import from_greeting
 from streamcast._cursor import Cursor
 from streamcast._errors import (
@@ -65,21 +57,21 @@ from streamcast._errors import (
     Superseded,
     TooSlow,
 )
-from streamcast._limits import PAGE_BYTES, PAGE_ROWS, pages
-from streamcast._protocol import decode, parse_greeting, parse_refusal, stream_name
-from streamcast._published import check_memory_limit
-from streamcast._remote import UPLOAD_EVERY, RemoteCursor
+from streamcast._protocol import (
+    Greeting,
+    decode,
+    parse_greeting,
+    parse_refusal,
+    stream_name,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
     from os import PathLike
     from types import TracebackType
     from typing import Self
 
-    from websockets.asyncio.client import ClientConnection
-
     from streamcast._filter import Where
-    from streamcast._protocol import Greeting
 
 Row = tuple[int | None, int | None, dict[str, object]]
 """`(offset, ts, row)`, as `recv` returns it."""
@@ -254,6 +246,41 @@ def _with_offset(uri: str, offset: int | None) -> str:
     return urlunsplit(split._replace(query=query))
 
 
+Handshake = Callable[[int | None], Awaitable[tuple[ClientConnection, Greeting]]]
+
+
+class Prelude(Protocol):
+    """Rows before the live socket, and the socket and greeting at the join."""
+
+    @property
+    def connection(self) -> ClientConnection | None: ...
+
+    @property
+    def info(self) -> Greeting: ...
+
+    def stream(self) -> AsyncGenerator[Row, None]: ...
+
+    async def close(self) -> None: ...
+
+
+class Recovery(Protocol):
+    """Recover a refused replay, or re-raise a refusal it cannot answer."""
+
+    async def recover(
+        self, refused: NotReplayable, handshake: Handshake, start: int | None
+    ) -> Prelude: ...
+
+
+class Mirror(Protocol):
+    """Best-effort remote copy of the local cursor, owned by the connector."""
+
+    def load(self) -> int | None: ...
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
 class Subscription:
     """A live subscription. Async-iterable, read-only, and offset-aware."""
 
@@ -277,7 +304,7 @@ class Subscription:
         info: Greeting,
         stream: str,
         cursor: Cursor | None = None,
-        catcher: Catcher | None = None,
+        catcher: Prelude | None = None,
     ) -> None:
         self._connection = connection
         self._info = info
@@ -718,88 +745,20 @@ async def _discard(connection: ClientConnection) -> None:
         return
 
 
-class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirrors it
-    """Open a subscription. Awaitable, and an async context manager.
+class Connector:
+    """Subscription lifetime with optional, already built recovery and mirror.
 
-        async with streamcast.connect(uri, offset=123) as stream: ...
-        stream = await streamcast.connect(uri)
-
-    `offset` is the resume point: absent for live-only, `streamcast.EARLIEST`
-    for everything the stream still holds, or an offset to resume from
-    inclusive. It is refused rather than ignored when the server cannot serve
-    it — see `NotReplayable`, which says which reason it is.
-
-    **`cursor=path` keeps the resume point on disk**, which is the loop every
-    consumer otherwise writes by hand. The file holds the last offset finished
-    with; the subscription resumes one above it and saves as it goes.
-
-        async with streamcast.connect(uri, cursor=".trades.offset") as sub:
-            async for offset, ts, msg in sub:
-                handle(msg)
-
-    That is the whole recovery story — stop the consumer, start it again, and
-    it picks up where it stopped. `offset` still wins if given, including
-    `offset=None` for "ignore the file, take the live stream", which is why
-    its default is a sentinel rather than None.
-
-    **The cursor lags on purpose.** It advances when you ask for the NEXT
-    message, is throttled to once a second, and is not saved at all if the
-    block exits with an exception — so a crash re-delivers rather than skips.
-    `Subscription.commit()` forces it for a consumer that batches or whose
-    work is not idempotent. See `_cursor`.
-
-    **`cursor_uri` ships that cursor to object storage**, so a consumer can
-    resume on a different box after losing this one:
-
-        streamcast.connect(uri, cursor=".trades.offset",
-                           cursor_uri="s3://streamcast/consumer1/stream.offset")
-
-    A daemon thread uploads it every `upload_every` seconds; credentials
-    resolve from the environment and `s3_options=S3Options(...)` overrides them, the
-    same way litelink does it. On connect the LOCAL cursor wins and the remote
-    is read only when there is no local one — the disaster-recovery case, and
-    the only one where a copy that lags should decide. See `_remote` for what
-    this deliberately does not solve.
-
-    **`catch_up=True` handles having been down too long.** A consumer that
-    falls past the server's `max_replay` is refused — the rows are in the
-    stream's published tables, not gone — and this reads the gap from there
-    with `StreamHandle.snapshot`, then picks the socket up where they ended:
-
-        streamcast.connect(uri, cursor=".trades.offset", catch_up=True)
-
-    Nothing is connected while the tables are read, because a subscriber that
-    holds a socket through a long catch-up is dropped for falling behind. It
-    loops, bounded by `catch_up_retries` (3), for a server that moves on while
-    the gap is being read. It reads the gap a page to a query, each page at
-    most `page_bytes` of Arrow (`PAGE_BYTES`, litelink's row group) and, if
-    set, `page_rows` rows; both None reads it in one query. `memory_limit`
-    caps the DuckDB database the gap is read through (`"1GB"`), as
-    `StreamHandle.snapshot` takes it; DuckDB's default is 80% of what the process may
-    use, so a consumer that catches up beside other work leaves room for it
-    here, and it means nothing without `catch_up=True`. `metadata=` overrides which metadata file to read —
-    otherwise it is the greeting's — and `s3_options=` the credentials. A stream that
-    cannot be read raises `CatchUpUnavailable` HERE, at `connect`, with a
-    message naming what was tried and what to change. See `_catchup`.
-
-    Every other keyword goes to `websockets.connect` unchanged. `compression`
-    defaults to None for the same reason the broker is run with uvicorn's
-    `ws_per_message_deflate=False`.
+    The socket and local cursor need no archive reader. Keeping those capabilities
+    injected lets publish and subscribe use the same wire without storage imports.
     """
 
     __slots__ = (
-        "_catch_up",
-        "_catch_up_retries",
-        "_memory_limit",
-        "_page_bytes",
-        "_page_rows",
         "_cursor",
         "_kwargs",
-        "_metadata",
         "_offset",
         "_remote",
         "_resolved",
-        "_s3",
+        "_recovery",
         "_stream",
         "_subscription",
         "_uri",
@@ -811,17 +770,10 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
         uri: str,
         *,
         offset: int | None | object = _UNSET,
-        cursor: str | PathLike[str] | None = None,
-        cursor_uri: str | None = None,
-        s3_options: S3Options | None = None,
-        upload_every: float = UPLOAD_EVERY,
+        cursor: Cursor | None = None,
         where: Where | None = None,
-        catch_up: bool = False,
-        catch_up_retries: int = CATCH_UP_RETRIES,
-        page_bytes: int | None = PAGE_BYTES,
-        page_rows: int | None = PAGE_ROWS,
-        memory_limit: str | None = None,
-        metadata: str | None = None,
+        recovery: Recovery | None = None,
+        mirror: Mirror | None = None,
         compression: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -831,32 +783,10 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
         # value type inferred from `compression`.
         self._kwargs: dict[str, Any] = {"compression": compression, **kwargs}
         self._where = where
-        self._catch_up = catch_up
-        self._catch_up_retries = catch_up_retries
-        pages(page_bytes, page_rows)
-        self._page_bytes = page_bytes
-        self._page_rows = page_rows
-        if memory_limit is not None:
-            check_memory_limit(memory_limit)
-
-        self._memory_limit = memory_limit
-        self._metadata = metadata
-        self._s3 = s3_options
         self._stream = stream_name(uri)
-        self._cursor = Cursor(cursor) if cursor is not None else None
-
-        self._remote: RemoteCursor | None = None
-        if cursor_uri is not None:
-            if self._cursor is None:
-                msg = "cursor_uri needs a cursor= to ship; it is a copy of one"
-                raise ValueError(msg)
-
-            self._remote = RemoteCursor(
-                self._cursor,
-                cursor_uri,
-                s3_options=s3_options,
-                upload_every=upload_every,
-            )
+        self._cursor = cursor
+        self._remote = mirror
+        self._recovery = recovery
 
         if not (offset is _UNSET or offset is None or isinstance(offset, int)):
             msg = f"offset is an int, None, or omitted — not {type(offset).__name__}"
@@ -899,55 +829,6 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
             await connection.close()
             raise
 
-    async def _recover(self, refused: NotReplayable) -> Subscription:
-        """Hand back a subscription that reads the gap before it connects.
-
-        **Nothing is connected while the published tables are read.** Holding
-        a socket through a catch-up that streams millions of rows makes the
-        server queue for a subscriber that is not reading, and `max_backlog`
-        drops it — a recovery that guaranteed its own failure. `Catcher` opens
-        the connection itself, after the gap is closed and at the offset the
-        tables actually reached, looping if the server has moved on since.
-        """
-        name = self._stream
-        # One throwaway live connection, always. Something has to describe
-        # the stream until the real connection exists — `durable`, `schema`
-        # and `metadata` are properties of the STREAM rather than of a
-        # connection — and the greeting is where its metadata file and id are
-        # published. `end_offset` and `replay` are replaced when the socket
-        # opens.
-        connection, probe = await self._handshake(None)
-        await connection.close()
-
-        uri = self._metadata or probe.metadata
-        if uri is None:
-            raise nowhere_to_read(name)
-
-        start = self._resolved if isinstance(self._resolved, int) else 1
-        # The greeting's id checks the file is this stream's; a caller who
-        # named a file meant that one, and is trusted to.
-        catcher = Catcher(
-            uri,
-            probe.stream_id if self._metadata is None else None,
-            name,
-            self._s3,
-            start,
-            self._catch_up_retries,
-            self._handshake,
-            self._where,
-            page_bytes=self._page_bytes,
-            page_rows=self._page_rows,
-            memory_limit=self._memory_limit,
-        )
-        # BEFORE handing anything back, so an unreadable table raises here
-        # rather than from whatever line first calls `recv`. Entering the
-        # block has to keep meaning that the subscription works.
-        await catcher.prepare()
-
-        self._subscription = Subscription(None, probe, name, self._cursor, catcher)
-
-        return self._subscription
-
     def _resolve(self) -> int | None:
         """The offset to subscribe at, reading the cursor if there is one.
 
@@ -959,8 +840,8 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
         (`__init__` takes built collaborators and does no I/O) is the same
         rule, and this is where it was being broken.
 
-        `Cursor` and `RemoteCursor` are still BUILT in `__init__`, because
-        building them is pure: one holds a path, the other validates a URI.
+        The public factories build the cursor and mirror without I/O: one
+        holds a path, the other validates a URI.
         """
         # ALWAYS read, even when an explicit offset makes the value unused:
         # `load` is what seeds the cursor's high-water mark, and without it
@@ -1005,12 +886,18 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
             connection, info = await self._handshake(self._resolved)
 
         except NotReplayable as refusal:
-            if not (self._catch_up and refusal.why in RECOVERABLE):
+            if self._recovery is None:
                 raise
 
             # Too far behind for the server to replay, which is exactly what
             # the published tables are for.
-            subscription = await self._recover(refusal)
+            catcher = await self._recovery.recover(
+                refusal, self._handshake, self._resolved
+            )
+            subscription = Subscription(
+                None, catcher.info, self._stream, self._cursor, catcher
+            )
+            self._subscription = subscription
 
         else:
             subscription = Subscription(connection, info, self._stream, self._cursor)
@@ -1049,6 +936,44 @@ class connect:  # noqa: N801 — `websockets.connect` is lowercase and this mirr
             self._remote.stop()
 
         await self._subscription.close()
+
+
+def connect(
+    uri: str,
+    *,
+    offset: int | None | object = _UNSET,
+    cursor: str | PathLike[str] | None = None,
+    where: Where | None = None,
+    compression: str | None = None,
+    **kwargs: Any,
+) -> Connector:
+    """Open a socket subscription with an optional local cursor.
+
+    Archive recovery and cursor shipping belong to the full `streamcast.connect`.
+    Reject their keywords here before websocket passthrough can defer the error.
+    """
+    for keyword in (
+        "catch_up",
+        "catch_up_retries",
+        "cursor_uri",
+        "s3_options",
+        "upload_every",
+        "memory_limit",
+        "metadata",
+        "page_bytes",
+        "page_rows",
+    ):
+        if keyword in kwargs:
+            raise TypeError(f"connect() got an unexpected keyword argument {keyword!r}")
+
+    return Connector(
+        uri,
+        offset=offset,
+        cursor=Cursor(cursor) if cursor is not None else None,
+        where=where,
+        compression=compression,
+        **kwargs,
+    )
 
 
 __all__ = ["Subscription", "connect"]

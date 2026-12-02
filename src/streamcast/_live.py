@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any, Final
 import pyarrow as pa
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from streamcast import _client, _log, _snapshot
+from streamcast import _connect, _log, _snapshot
 from streamcast._errors import NotReplayable, TooSlow
 from streamcast._limits import MAX_TAIL, PAGE_BYTES, PAGE_ROWS, pages
 from streamcast._published import BATCH, DEFAULT_CACHE, ReadCache
@@ -149,7 +149,7 @@ class Live:
 
     async def _connect(self) -> Any:
 
-        connecting = _client.connect(
+        connecting = _connect.connect(
             self._broker,
             offset=self._end,
             catch_up=True,
@@ -168,7 +168,7 @@ class Live:
             # log; a current one starts it at the log's first row. Against
             # an old one this is the best left, and a row committed between
             # the refusal and this subscribe is missed — upgrade the broker.
-            subscription = await _client.connect(self._broker, where=self._where)
+            subscription = await _connect.connect(self._broker, where=self._where)
 
         # The latest word on where the history is: a restarted broker may
         # serve a migrated stream, whose metadata the next rebase must read.
@@ -536,7 +536,7 @@ async def live(
     # One connection for the greeting, closed before the tables are read:
     # nothing is held open while they are (I7). The subscription that stays
     # open is made at the snapshot's end, in `_start`.
-    async with _client.connect(broker) as probe:
+    async with _connect.connect(broker) as probe:
         greeting = probe.info
 
     uri = _require(broker, greeting.metadata)

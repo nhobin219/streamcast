@@ -51,7 +51,7 @@ import contextlib
 import time
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed
@@ -60,7 +60,6 @@ from websockets.protocol import State
 from streamcast._client import _refusal
 from streamcast._codec import from_greeting
 from streamcast._errors import ExactlyOnceUnavailable, ProtocolError
-from streamcast._limits import MAX_IN_FLIGHT
 from streamcast._metrics import PUBLISH_LAG
 from streamcast._protocol import (
     Greeting,
@@ -72,6 +71,20 @@ from streamcast._protocol import (
     publish_path,
     stream_name,
 )
+
+MAX_IN_FLIGHT: Final = 64
+"""Publish frames a connection may have unanswered — both ends' default.
+
+The client's window: enough that a publisher calling `submit` keeps the
+server's writer fed, so its rows group into one commit rather than one round
+trip each; few enough that a dropped connection leaves a short tail to check
+on reconnect (`docs/SPEC.md` §6b). The server's bound: how many replies it
+will owe one connection before it stops reading it — backpressure at the
+socket, not an error. `BrokerConfig` take one int or a map choosing the
+window for connections to each served stream; it is not a stream-wide total.
+The two ends share a default.
+"""
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence

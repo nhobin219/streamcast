@@ -11,7 +11,8 @@ from pydantic import TypeAdapter, ValidationError
 
 import streamcast
 from streamcast import Storage, Stream, StreamSpec, to_arrow
-from streamcast._limits import MAX_BACKLOG, MAX_IN_FLIGHT, MAX_INBOUND, MAX_PUBLISHERS
+from streamcast._limits import MAX_BACKLOG, MAX_INBOUND, MAX_PUBLISHERS
+from streamcast._publish import MAX_IN_FLIGHT
 from streamcast._spec import Initialization, Maintenance
 from streamcast._stream import MAX_REPLAY
 

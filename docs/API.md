@@ -1335,6 +1335,12 @@ sub.caught_up() -> bool                         # not "the inbox is empty"
 sub.paused -> bool                              # read-only: held at the window's bound
 ```
 
+`inbox` opens subscriptions through the full `streamcast.connect`, so a receiver
+can recover beyond the broker's replay window. It forwards `catch_up_retries`,
+`page_bytes`, `page_rows`, `memory_limit`, `metadata`, `cursor`, `cursor_uri`,
+`s3_options` and `upload_every` with `connect`'s defaults and validation, applied
+on inbox entry before opening the socket. `catch_up` defaults to `False`.
+
 **One transaction holds the work, its input and its output.** An inbox row's
 `tx` already holds the row's delete; an outbox `send` takes the same `tx`. A
 crash before COMMIT redelivers the input and enqueues nothing; after it, the
@@ -1508,8 +1514,10 @@ with no database. [`SPEC.md`](SPEC.md) §6c has the reasoning.
 
 ```python
 streamcast.connect(uri, *, offset=<unset>, cursor=None, cursor_uri=None,
-                   s3_options=None, upload_every=30.0, catch_up=False,
-                   catch_up_retries=3, metadata=None,
+                   s3_options=None, upload_every=30.0, where=None,
+                   catch_up=False, catch_up_retries=3,
+                   page_bytes=PAGE_BYTES, page_rows=PAGE_ROWS,
+                   memory_limit=None, metadata=None, compression=None,
                    **websockets_kwargs) -> Subscription
 ```
 
@@ -1726,6 +1734,11 @@ sub.commit(offset)    # ...at an offset you actually committed
 ```
 
 ### `catch_up` — when the server will not replay that far back
+
+`streamcast.connect` builds archive recovery and cursor shipping separately from
+its socket connector. It keeps the full keyword set: pagination remains available
+with catch-up, defaults to `PAGE_BYTES` and `PAGE_ROWS`, and invalid budgets
+such as `page_bytes=0` raise `ValueError` at the call, before any I/O.
 
 A consumer that has been down long enough falls past `max_replay`, and the server refuses
 with `NotReplayable(why="too_old")`. The rows are not gone — they are in the stream's

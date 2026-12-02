@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import duckdb
 import pyarrow as pa
 import pytest
 
 import streamcast
-from streamcast import _client, _log, _published, _snapshot
+from streamcast import _catchup, _client, _connect, _log, _published, _snapshot
+from streamcast._limits import PAGE_BYTES, PAGE_ROWS
+from streamcast._remote import RemoteCursor
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -122,7 +125,132 @@ def pages(monkeypatch) -> list[tuple[int, int]]:
     return seen
 
 
+@pytest.mark.parametrize("budgets", [{}, {"page_bytes": 128, "page_rows": 7}])
+async def test_the_full_connect_forwards_every_keyword(
+    serve, published, scans, tmp_path, monkeypatch, budgets
+):
+    """Exercise recovery and the live join with every full-factory keyword.
+
+    Capture the storage and transport boundaries as well as delivered rows:
+    accepting a keyword but dropping it must fail even if these rows fit.
+    """
+    catchers = []
+    build = _catchup.Catcher
+
+    def catcher(*args, **kwargs):
+        catchers.append((args, kwargs))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(_catchup, "Catcher", catcher)
+    remote = Mock(spec=RemoteCursor)
+    remote.load.return_value = None
+    mirror = Mock(return_value=remote)
+    monkeypatch.setattr(_connect, "RemoteCursor", mirror)
+    opened = []
+    websocket = _client._ws_connect
+
+    async def connecting(uri, **kwargs):
+        opened.append((uri, kwargs))
+        return await websocket(uri, **kwargs)
+
+    monkeypatch.setattr(_client, "_ws_connect", connecting)
+    path = tmp_path / "consumer.offset"
+    metadata = published.metadata_uri
+    s3 = streamcast.S3Options(region="us-east-1")
+    headers = {"X-Consumer": "contract-test"}
+    async with serve(published, maintain=False) as uri:
+        async with streamcast.connect(
+            uri,
+            offset=1,
+            cursor=path,
+            cursor_uri="s3://bucket/consumer.offset",
+            s3_options=s3,
+            upload_every=12.5,
+            where={"i": [2, ROWS - 1, ROWS]},
+            catch_up=True,
+            catch_up_retries=5,
+            memory_limit="77MB",
+            metadata=metadata,
+            compression="deflate",
+            additional_headers=headers,
+            max_queue=3,
+            **budgets,
+        ) as sub:
+            got = [await sub.recv() for _ in range(2)]
+            # Exhaust the archive and join the socket, then prove the same
+            # filter applies there and that the live row follows the gap.
+            await published.send_many([{"i": -1}, {"i": ROWS}])
+            got.append(await sub.recv())
+
+    assert [row["i"] for _, _, row in got] == [2, ROWS - 1, ROWS]
+    assert [offset for offset, _, _ in got] == [3, ROWS, ROWS + 2]
+    assert path.read_text().strip() == str(ROWS + 2)
+    assert len(catchers) == 1
+    args, options = catchers[0]
+    assert args[:6] == (metadata, None, "t", s3, 1, 5)
+    assert args[7] == {"i": [2, ROWS - 1, ROWS]}
+    assert options == {
+        "page_bytes": budgets.get("page_bytes", PAGE_BYTES),
+        "page_rows": budgets.get("page_rows", PAGE_ROWS),
+        "memory_limit": "77MB",
+    }
+    assert scans
+    if budgets:
+        assert len(scans) > 1
+        assert all(end - start <= 7 for start, end in scans)
+
+    mirror.assert_called_once()
+    mirror_args, mirror_kwargs = mirror.call_args
+    assert mirror_args[0].path == path
+    assert mirror_args[1] == "s3://bucket/consumer.offset"
+    assert mirror_kwargs == {"s3_options": s3, "upload_every": 12.5}
+    remote.load.assert_called_once_with()
+    remote.start.assert_called_once_with()
+    remote.stop.assert_called_once_with()
+    assert len(opened) == 3  # refused replay, metadata probe, live join
+    assert "offset=1" in opened[0][0]
+    assert "offset=" not in opened[1][0]
+    assert f"offset={ROWS + 1}" in opened[2][0]
+    assert all("where=" in target for target, _ in opened)
+    assert all(
+        options
+        == {
+            "compression": "deflate",
+            "additional_headers": headers,
+            "max_queue": 3,
+        }
+        for _, options in opened
+    )
+
+
 class TestEveryCallThatPagesTakesTheBudgets:
+    @pytest.mark.parametrize("budgets", [{}, {"page_bytes": 128, "page_rows": 7}])
+    async def test_inbox(self, serve, published, scans, tmp_path, budgets):
+        store = await streamcast.SqliteStore.open(tmp_path / "inbox.db")
+        try:
+            async with (
+                serve(published) as uri,
+                streamcast.inbox(
+                    uri,
+                    subscriber="s",
+                    store=store,
+                    offset=1,
+                    catch_up=True,
+                    **budgets,
+                ) as sub,
+            ):
+                got = [await sub.recv() for _ in range(ROWS)]
+
+        finally:
+            await store.close()
+
+        assert [offset for offset, _ts, _row, _tx in got] == list(range(1, ROWS + 1))
+        assert [row["i"] for _offset, _ts, row, _tx in got] == list(range(ROWS))
+        assert scans, "the inbox must read the refused range from the archive"
+        if budgets:
+            assert len(scans) > 1
+            assert all(end - start <= 7 for start, end in scans)
+
     async def test_connect(self, serve, published, scans):
         async with (
             serve(published, maintain=False) as uri,
@@ -154,7 +282,7 @@ class TestEveryCallThatPagesTakesTheBudgets:
         """A live view catches up when it reconnects, through `connect`."""
 
         asked = []
-        connect = _client.connect
+        connect = _connect.connect
 
         def recording(*args, **kwargs):
             if kwargs.get("catch_up"):
@@ -162,7 +290,7 @@ class TestEveryCallThatPagesTakesTheBudgets:
 
             return connect(*args, **kwargs)
 
-        monkeypatch.setattr(_client, "connect", recording)
+        monkeypatch.setattr(_connect, "connect", recording)
         async with (
             serve(published, maintain=False) as uri,
             await streamcast.StreamHandle.live(uri, page_bytes=12_345, page_rows=67),

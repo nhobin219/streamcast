@@ -58,7 +58,8 @@ from streamcast._broker.model import (
 )
 from streamcast._broker.upgrade import upgrade_registry
 from streamcast._catchup import CatchUpUnavailable
-from streamcast._client import Subscription, connect
+from streamcast._client import Subscription
+from streamcast._connect import connect
 from streamcast._cursor import Cursor
 from streamcast._errors import (
     AcknowledgedRowsLost,
