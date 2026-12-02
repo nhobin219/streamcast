@@ -300,9 +300,13 @@ a sentence the change does not need.
   (`git rev-parse origin/main^{tree}` equals `git rev-parse <pr-head>^{tree}`), and
   needs no second run on `main`; one that was behind, or merged after another landed,
   waits for `main`'s run. A run still pending is not a pass.
-- **Watch the release workflow through, and confirm the upload** at
-  `https://pypi.org/pypi/streamcast/X.Y.Z/json`; the project's own JSON is cached and
-  lags behind.
+- **Watch the release workflow through, and confirm both uploads** at
+  `https://pypi.org/pypi/streamcast-client/X.Y.Z/json` and
+  `https://pypi.org/pypi/streamcast/X.Y.Z/json`; the projects' own JSON is cached and
+  lags behind. The tag matches both distribution versions and the exact client pin
+  before building. Publication uploads `streamcast-client` first, then `streamcast`,
+  so the full distribution's dependency exists when it becomes available. A retry
+  skips files already on PyPI, including an upload whose acknowledgement was lost.
 - **A release that splits a deployment is yanked on PyPI**, with a reason that names the
   release to use instead and the issue.
 

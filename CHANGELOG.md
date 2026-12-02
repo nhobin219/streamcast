@@ -35,6 +35,12 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Changed
 
+- The release workflow builds both distributions, checks the tag against both
+  versions and the exact client pin, and allows only the client workspace source.
+  It tests the client wheel alone and publishes a row from that isolated install
+  to a broker installed from both wheels. PyPI uploads `streamcast-client` before
+  `streamcast`, with existing files skipped on retry, so a partial upload cannot
+  leave the full distribution without its matching client.
 - The socket connector takes archive recovery and the remote cursor through
   protocols, so publish and subscribe modules reach no heavy dependency.
   `streamcast.connect` keeps every keyword, default and eager validation,

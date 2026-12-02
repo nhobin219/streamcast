@@ -25,15 +25,25 @@ jobs:
       # fact, and PyPI will not let the second one be corrected later: a release
       # is immutable, so a `v0.2.0` tag that ships 0.1.0 burns the version
       # number. Fail before anything is built.
-      - name: Tag matches the packaged version
+      - name: Tag matches both packaged versions and the client pin
         run: |
           tagged="${GITHUB_REF_NAME#v}"
           packaged=$(uv version --short)
-          if [ "$tagged" != "$packaged" ]; then
-            echo "tag $GITHUB_REF_NAME declares $tagged, pyproject.toml says $packaged" >&2
+          client=$(uv version --short --package streamcast-client)
+          if [ "$tagged" != "$packaged" ] || [ "$tagged" != "$client" ]; then
+            echo "tag $GITHUB_REF_NAME declares $tagged, streamcast says $packaged, streamcast-client says $client" >&2
             exit 1
           fi
-          echo "both say $packaged"
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          pin = f"streamcast-client=={os.environ['GITHUB_REF_NAME'][1:]}"
+          if pin not in project["dependencies"]:
+              raise SystemExit(f"streamcast must require {pin} exactly")
+          PY
+          echo "both distributions and the client pin match $tagged"
 
       # A pushed tag cannot be corrected without re-running this workflow, so
       # its message is checked here too: annotated, reading "streamcast X.Y.Z"
@@ -58,27 +68,30 @@ jobs:
           fi
           echo "tag reads \"$want\""
 
-      # **A path source must never reach PyPI.** While litelink and streamcast
-      # change together, `[tool.uv.sources]` points at a checkout next door.
-      # `uv` leaves it out of the built metadata, so a wheel would install and
-      # resolve the version floor correctly — but a release cut from a tree
-      # still carrying it was built against a litelink that is not the one the
-      # floor names, and nothing downstream could tell. Fail loudly instead.
-      - name: No path dependencies in the released tree
+      # The client workspace source builds the two distributions together.
+      # Other overrides can test dependencies different from the published
+      # floors while leaving no trace in wheel metadata, so refuse them.
+      - name: Only the client workspace source is allowed
         run: |
-          if grep -q "^\[tool.uv.sources\]" pyproject.toml; then
-            echo "pyproject.toml still has [tool.uv.sources] — a release must" >&2
-            echo "resolve its dependencies from the index, not from a sibling" >&2
-            echo "checkout. Drop it and pin the floor." >&2
-            exit 1
-          fi
-          echo "dependencies resolve from the index"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
 
-      # Pure Python, one wheel. There is no build hook and nothing vendored —
+          for path, allowed in (
+              ("pyproject.toml", {"streamcast-client": {"workspace": True}}),
+              ("client/pyproject.toml", {}),
+          ):
+              project = tomllib.loads(Path(path).read_text())
+              sources = project.get("tool", {}).get("uv", {}).get("sources", {})
+              if sources != allowed:
+                  raise SystemExit(f"{path}: release sources must be {allowed!r}")
+          PY
+
+      # Pure Python, two distributions. No build hook and nothing vendored —
       # litelink carries binaries and needs a wheel per platform; this does not.
       - name: Build
         run: |
-          uv build
+          uv build --all-packages
           ls -la dist/
 
       - uses: actions/upload-artifact@v7
@@ -87,7 +100,7 @@ jobs:
           path: dist/
 
   smoke:
-    name: Install the wheel and run a stream through it
+    name: Install both wheels and publish from the client alone
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -97,6 +110,13 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      - name: Test the client wheel without the broker
+        run: |
+          uv venv --python 3.11 client-only
+          uv pip install --python client-only/bin/python dist/streamcast_client-*.whl pytest pytest-asyncio
+          client-only/bin/python -I -c "import importlib.util, streamcast_client; from pathlib import Path; assert importlib.util.find_spec('streamcast') is None; assert importlib.util.find_spec('pyarrow') is None; assert (Path(streamcast_client.__file__).parent / 'py.typed').exists()"
+          client-only/bin/python -I -m pytest -c client/pyproject.toml -o asyncio_mode=auto client/tests -q
 
       # Against the built WHEEL in a clean environment, not the source tree.
       # Every packaging defect this could have looks identical from a checkout:
@@ -108,7 +128,7 @@ jobs:
           uv venv --python 3.11 cold
           uv pip install --python cold/bin/python dist/*.whl
           cd /tmp && "$GITHUB_WORKSPACE/cold/bin/python" - <<'PY'
-          import asyncio, tempfile
+          import asyncio, os, tempfile
           from pathlib import Path
           import streamcast, uvicorn
 
@@ -160,13 +180,33 @@ jobs:
                   assert all(isinstance(ts, int) for _, ts, _ in got), got[:3]
                   assert got[7][2]["price"] == 7.0, got[7]
 
+                  # A separate interpreter has only the client wheel and its
+                  # dependencies: a broker import here must fail, even though
+                  # the serving interpreter has the full installation.
+                  producer = await asyncio.create_subprocess_exec(
+                      str(Path(os.environ["GITHUB_WORKSPACE"]) / "client-only/bin/python"),
+                      "-I", "-c", "\n".join([
+                          "import asyncio, sys, streamcast_client",
+                          "async def main():",
+                          "    async with streamcast_client.publish(sys.argv[1]) as pub:",
+                          "        assert await pub.send({'event_ts': 50, 'price': 50.0}) == 51",
+                          "asyncio.run(main())",
+                      ]), uri,
+                  )
+                  async with asyncio.timeout(10):
+                      assert await producer.wait() == 0
+
+                  async with streamcast.connect(uri, offset=51) as sub:
+                      offset, _, published = await sub.recv()
+                  assert offset == 51 and published == {"event_ts": 50, "price": 50.0}
+
                   # The log is a queryable table, which is the reason litelink
                   # is underneath this. A wheel that served rows over a log
                   # nothing could query would pass every other check here.
                   rows = stream.log.sql(
                       "SELECT count(*) n, max(price) high FROM log"
                   ).read_all().to_pylist()[0]
-                  assert (rows["n"], rows["high"]) == (50, 49.0), rows
+                  assert (rows["n"], rows["high"]) == (51, 50.0), rows
 
                   await lifespan.__aexit__(None, None, None)
                   server.should_exit = True
@@ -176,7 +216,7 @@ jobs:
                   await stream.aclose()
 
           asyncio.run(main())
-          print("cold box: 50 rows replayed out of a queryable log via an installed wheel")
+          print("cold box: replayed 50 rows and published from the isolated client wheel")
           PY
 
   publish:
@@ -198,7 +238,23 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Separate the distributions for ordered uploads
+        run: |
+          mkdir -p packages/client packages/streamcast
+          mv dist/streamcast_client-* packages/client/
+          mv dist/streamcast-* packages/streamcast/
+      # If the second upload fails, the first leaves only an unused client
+      # version. A retry skips files PyPI already has, including a lost ack.
+      - name: Publish streamcast-client
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/client/
+          skip-existing: true
+      - name: Publish streamcast
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/streamcast/
+          skip-existing: true
 
   github-release:
     name: GitHub release
