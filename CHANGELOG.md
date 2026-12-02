@@ -17,6 +17,8 @@ there was nothing to have changed from. Everything above it is ordinary.
   including catch-up's `page_bytes` and `page_rows`. The shared publish window
   default lives beside the publisher. This prepares the light client boundary
   for 0.31.0 without changing the full public API or the wire.
+  The database inbox also uses the full connector, preserving catch-up,
+  archive page budgets and remote-cursor options on startup and reconnect.
 
 ## 0.30.2 — 2026-12-01
 

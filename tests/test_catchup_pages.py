@@ -224,6 +224,33 @@ async def test_the_full_connect_forwards_every_keyword(
 
 
 class TestEveryCallThatPagesTakesTheBudgets:
+    @pytest.mark.parametrize("budgets", [{}, {"page_bytes": 128, "page_rows": 7}])
+    async def test_inbox(self, serve, published, scans, tmp_path, budgets):
+        store = await streamcast.SqliteStore.open(tmp_path / "inbox.db")
+        try:
+            async with (
+                serve(published) as uri,
+                streamcast.inbox(
+                    uri,
+                    subscriber="s",
+                    store=store,
+                    offset=1,
+                    catch_up=True,
+                    **budgets,
+                ) as sub,
+            ):
+                got = [await sub.recv() for _ in range(ROWS)]
+
+        finally:
+            await store.close()
+
+        assert [offset for offset, _ts, _row, _tx in got] == list(range(1, ROWS + 1))
+        assert [row["i"] for _offset, _ts, row, _tx in got] == list(range(ROWS))
+        assert scans, "the inbox must read the refused range from the archive"
+        if budgets:
+            assert len(scans) > 1
+            assert all(end - start <= 7 for start, end in scans)
+
     async def test_connect(self, serve, published, scans):
         async with (
             serve(published, maintain=False) as uri,

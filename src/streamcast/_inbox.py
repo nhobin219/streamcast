@@ -70,7 +70,8 @@ from typing import TYPE_CHECKING, Any, Self
 import msgspec
 from websockets.exceptions import ConnectionClosed
 
-from streamcast._client import _arrived, connect
+from streamcast._client import _arrived
+from streamcast._connect import connect
 from streamcast._errors import StreamMismatch, TooSlow
 from streamcast._limits import BACKOFF, INBOX_MAX_BYTES, INBOX_RESUME_AT, POLL_EVERY
 from streamcast._protocol import stream_name
@@ -738,7 +739,10 @@ class inbox:  # noqa: N801 — a sibling of `connect` and `outbox`
     `subscriber` names one consumer's place in the stream. `offset=` places a
     subscriber with no saved state (the default is the latest offset), and is
     refused for one that has some. `catch_up=True` is `connect`'s, for a
-    receiver that falls past what the server replays. The receive window is
+    receiver that falls past what the server replays. Recovery options go to
+    the full `streamcast.connect`, including `catch_up_retries`, `page_bytes`,
+    `page_rows` and the remote cursor, so the receiver retains archive recovery.
+    They use `connect`'s defaults and are validated on inbox entry. The receive window is
     `inbox_max_bytes` (`INBOX_MAX_BYTES`), `inbox_max_rows` (None) and
     `inbox_resume_at` (`INBOX_RESUME_AT`); see the module.
     Startup validates identity and recounts durable occupancy: at or above

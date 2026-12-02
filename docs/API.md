@@ -1335,6 +1335,12 @@ sub.caught_up() -> bool                         # not "the inbox is empty"
 sub.paused -> bool                              # read-only: held at the window's bound
 ```
 
+`inbox` opens subscriptions through the full `streamcast.connect`, so a receiver
+can recover beyond the broker's replay window. It forwards `catch_up_retries`,
+`page_bytes`, `page_rows`, `memory_limit`, `metadata`, `cursor`, `cursor_uri`,
+`s3_options` and `upload_every` with `connect`'s defaults and validation, applied
+on inbox entry before opening the socket. `catch_up` defaults to `False`.
+
 **One transaction holds the work, its input and its output.** An inbox row's
 `tx` already holds the row's delete; an outbox `send` takes the same `tx`. A
 crash before COMMIT redelivers the input and enqueues nothing; after it, the
