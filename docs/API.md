@@ -49,14 +49,15 @@ would let one compressed frame be shared across connections — the same frames 
 
 `uv add streamcast-client` installs the light `streamcast_client` package for
 `publish`, `Publication`, `PublisherMark`, `connect`, `Subscription`, `Cursor`,
-`Greeting`, `EARLIEST` and the wire errors. It uses `websockets`, `msgspec` and
+`Greeting`, `EARLIEST`, the control items (`ReplayEnd`, `Control`, `ControlKind`)
+and the wire errors. It uses `websockets`, `msgspec` and
 `opentelemetry-api`; it needs no broker or storage libraries.
 
 ```python
 import streamcast_client
 
 streamcast_client.connect(uri, *, offset=..., cursor=None, where=None,
-                          compression=None, **kwargs)
+                          control=None, compression=None, **kwargs)
 ```
 
 The omitted `offset` reads the cursor if supplied; `offset=None` explicitly takes
@@ -1543,8 +1544,8 @@ streamcast.connect(uri, *, offset=<unset>, cursor=None, cursor_uri=None,
                    s3_options=None, upload_every=30.0, where=None,
                    catch_up=False, catch_up_retries=3,
                    page_bytes=PAGE_BYTES, page_rows=PAGE_ROWS,
-                   memory_limit=None, metadata=None, compression=None,
-                   **websockets_kwargs) -> Subscription
+                   memory_limit=None, metadata=None, control=None,
+                   compression=None, **websockets_kwargs) -> Subscription
 ```
 
 Awaitable and an async context manager, like `websockets.connect`.
@@ -1585,8 +1586,12 @@ sub.commit(offset=None) -> None   # save the cursor now — see Resuming
 
 sub.offset -> int | None          # the last offset RECEIVED — the resume cursor
 sub.info -> Greeting              # what the server said at subscribe
+sub.control_kinds -> frozenset[str]  # control kinds this connection is sent
 sub.connection -> ClientConnection  # the websockets object, unwrapped
 ```
+
+With `control=` the same calls also yield the requested control items, such as
+`ReplayEnd`, in order with the rows — see [`control=`](#control--control-frames-in-order-with-the-rows).
 
 `msg` is a `dict` over the stream's declared columns — **exactly** the row the publisher
 sent, with no offset key and nothing else injected, so it can be logged, forwarded or
@@ -1621,6 +1626,8 @@ The same rows in the same order as `recv`, checked the same way. The cursor coun
 batch as handled when the next one is asked for, so a handler that raises reads the whole
 batch again. If the connection ends partway through, the rows before it are returned and
 the next call raises the refusal, whose resume offset is the last row you were given.
+With `control=`, a control item ends its batch as the last element, so no batch spans
+the end of the replay.
 
 `info` is the greeting: `end_offset` (the server's frontier at subscribe), `replay` (the
 `[start, end)` about to be replayed, or `None`), `durable` (whether these offsets survive
@@ -1695,6 +1702,61 @@ understood the predicate rather than assume it.
 On a **live-only** stream with no `schema=`, there are no declared columns, so no name can be checked and any
 is accepted. A typo silently matches nothing there — a property of having no schema rather
 than of the filter.
+
+### `control=` — control frames in order with the rows
+
+```python
+async with streamcast.connect(uri, offset=1, where={"ticker": "AAPL"},
+                              control={"replay_end"}) as sub:
+    if "replay_end" not in sub.control_kinds:
+        ...                                    # this broker does not mark; you decide
+    async for item in sub:
+        match item:
+            case streamcast.ReplayEnd(end_offset=n): ...   # in order, exactly once
+            case (offset, ts, msg): ...
+```
+
+`control=` names the **control kinds** to receive, in order with the rows on the one
+connection; `ControlKind` is `Literal["replay_end"]` in this release. The client offers
+the WebSocket subprotocol `streamcast.control.1`, and a broker that selects it lists the
+kinds it sends in the greeting: that list is `sub.control_kinds`. Without `control=`, the
+subscription yields `Row` exactly as before, and the broker sends exactly the bytes it
+always did. With it, the element type is `Row | Control` (`Control = ReplayEnd`), typed by
+two overloads of `connect`.
+
+**`ReplayEnd(end_offset)`** comes once, after the last replayed row and before the first
+live row — whether or not any replayed row matched `where=`, and straight after the
+greeting on a live-only subscribe. It means: **this subscription will receive no row
+below `end_offset` that it has not already received.** `end_offset` is
+`sub.info.end_offset`, the server's frontier at subscribe, and `None` on a stream with no
+log; it is not a count, and a restore fence or a filter can leave the last replayed row
+far below it. Under `catch_up=True` the published tables' rows come first, then the
+server's replay, then the mark with the live connection's `end_offset`.
+
+- **Only the kinds you asked for, and the broker listed, are yielded.** Anything else is
+  skipped, including kinds a later broker adds, so `offset, ts, msg = item` never meets a
+  kind you did not ask for.
+- **A control item moves neither `sub.offset` nor the cursor.** They stay the last row
+  handed over: the mark is not a row you handled.
+- **Iteration still ends quietly on 1000/1001.** A connection that ends before the mark
+  never sent it: a consumer that needs the replay complete checks that it got
+  `ReplayEnd`, and reconnects from its cursor for a new one if it did not.
+- **Against a broker from before control frames**, the subscription opens as always:
+  `sub.control_kinds` is empty and no control item comes. Nothing raises; the caller
+  decides what to do without the mark.
+- **Raised at `connect`:** `ValueError` for a kind this build does not know, or none;
+  `TypeError` for `control=` together with `subprotocols=` (one subprotocol is selected
+  per connection, so the two are not merged).
+- **`ProtocolError`** for a control frame on a connection that did not select the token
+  (a proxy that drops only the response header), a requested kind the greeting did not
+  list, a second `ReplayEnd`, an `end_offset` that differs from the greeting's, a row
+  below `end_offset` after the mark, or an object frame without a string `"control"`.
+
+**Upgrade order: brokers first, then turn on `control=`.** The reverse is safe for a
+Python caller, which sees an empty `control_kinds`. A browser page that offers the token
+to an older broker has its connection fail with 1006; [SPEC §2](SPEC.md#control-frames)
+gives the one-retry fallback. Measured cost, on the client's own per-row work: see the
+CHANGELOG.
 
 ## Resuming
 
@@ -2562,6 +2624,14 @@ log; `ts` is `null` only for a row of a log created before `streamcast_ts` exist
 
 `wscat ws://localhost:8765/trades?offset=0` is a working subscriber, and a consumer in any
 language needs a JSON parser rather than this document.
+
+A subscriber that offers the subprotocol `streamcast.control.1` is also sent **control
+frames**: JSON objects naming their kind, `{"control":"replay_end","end_offset":1861}`,
+between the rows. A row is an array and a control frame an object, so a reader branches
+on `Array.isArray`, and skips a kind it does not know. The greeting lists the kinds the
+broker sends, as `"control"`, on that connection only; one that does not offer the token
+is sent none of this. [SPEC §2](SPEC.md#control-frames) has the rules and a browser
+reader with its fallback for older brokers.
 
 Encoding is [msgspec](https://github.com/jcrist/msgspec), which sits on the hot path in
 both directions — every publish encodes a row, every replayed row re-encodes one. Measured

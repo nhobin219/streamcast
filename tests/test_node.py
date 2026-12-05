@@ -26,6 +26,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import websockets
+from streamcast_client import _protocol
 
 import streamcast
 from tests.test_types import SCHEMA, TRACE, row
@@ -118,3 +120,82 @@ async def test_a_browser_websocket_reads_and_writes_a_stream(tmp_path, serve, no
         [2, plain(row(2))],
         [3, plain(published)],
     ]
+
+
+CONTROL_CLIENT = ROOT / "tests" / "js" / "control.mjs"
+
+
+async def run_control(node: str, url: str, rows: int) -> dict:
+    process = await asyncio.create_subprocess_exec(
+        node,
+        str(CONTROL_CLIENT),
+        url,
+        str(SPEC),
+        str(rows),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(process.communicate(), timeout=60)
+    assert process.returncode == 0, f"node failed: {out.decode()} {err.decode()}"
+    return json.loads(out)
+
+
+async def test_a_browser_reader_selects_control_and_reads_the_mark(
+    tmp_path, serve, node
+):
+    """SPEC §2's `subscribe`, against this broker: the token is selected on
+    the first try, the greeting lists `replay_end`, and the mark arrives after
+    the replayed rows with the greeting's `end_offset`.
+
+    Falsified by never selecting the token at the broker: the reader fell
+    back, selected nothing and got no mark.
+    """
+    stream = streamcast.StreamHandle.open(
+        streamcast.Stream(
+            spec=streamcast.StreamSpec(name="otel", schema=SCHEMA),
+            storage=streamcast.Storage(root=Path(tmp_path).absolute()),
+        ),
+        initialization="create_if_absent",
+    )
+    await stream.send_many([row(1), row(2)])
+    async with serve(stream, maintain=False) as uri:
+        seen = await run_control(node, f"{uri}?offset=1", rows=2)
+
+    assert seen["offered"] == [["streamcast.control.1"]]
+    assert seen["protocol"] == "streamcast.control.1"
+    assert seen["kinds"] == ["replay_end"]
+    assert seen["order"] == [1, 2, {"control": "replay_end", "end_offset": 3}]
+
+
+async def test_a_browser_reader_falls_back_on_a_broker_without_control(node):
+    """SPEC §2's `subscribe`, against a broker that predates the token.
+
+    That broker selects nothing, as Starlette's `accept()` without a
+    subprotocol does; the scripted one here does the same through
+    `websockets`, which is all the handshake is about. The browser fails the
+    first connection with 1006 before it opens, and the reader connects once
+    more without the token and reads the rows.
+
+    Falsified by dropping the reconnect from the SPEC's sketch: the reader
+    timed out on the failed connection.
+    """
+
+    async def old_broker(connection):
+        await connection.send(
+            _protocol.greeting(stream="t", end_offset=3, replay=(1, 3), durable=True)
+        )
+        for offset in (1, 2):
+            await connection.send(
+                _protocol.encode(offset, 0, {"n": offset}, None), text=True
+            )
+
+        await connection.wait_closed()
+
+    async with websockets.serve(old_broker, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        seen = await run_control(node, f"ws://127.0.0.1:{port}/t?offset=1", rows=2)
+
+    assert seen["offered"] == [["streamcast.control.1"], []]
+    assert seen["protocol"] == ""
+    assert seen["kinds"] == []
+    assert seen["order"] == [1, 2]

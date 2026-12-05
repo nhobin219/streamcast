@@ -19,6 +19,7 @@ from streamcast_client._protocol import (
     parse_subscribe,
     refusal,
 )
+from streamcast_client._protocol import CONTROL as CONTROL_SUBPROTOCOL
 from streamcast_client._tasks import join
 from websockets.exceptions import ConnectionClosed
 
@@ -417,7 +418,14 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
             await websocket.send_denial_response(error(fault))
             return
 
-        await websocket.accept()
+        # The control subprotocol is selected on a subscribe only: a
+        # publisher is sent nothing after its greeting, so there is nothing to
+        # opt into. Decided from the same query test as `action`, before the
+        # accept, because the selection is part of the handshake's response.
+        control = action == "data.read" and (
+            CONTROL_SUBPROTOCOL in websocket.scope.get("subprotocols", ())
+        )
+        await websocket.accept(subprotocol=CONTROL_SUBPROTOCOL if control else None)
         original_receive = websocket._receive
 
         async def bounded_receive():
@@ -481,7 +489,9 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
                             peer, requested.publisher
                         )
                     else:
-                        await generation.stream.serve_subscriber(peer, requested, where)
+                        await generation.stream.serve_subscriber(
+                            peer, requested, where, control=control
+                        )
                 except ConnectionClosed:
                     pass
                 except ProtocolError as exc:

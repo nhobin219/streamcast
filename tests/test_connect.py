@@ -29,6 +29,7 @@ def test_full_connect_keeps_every_keyword_and_default():
         "page_rows",
         "memory_limit",
         "metadata",
+        "control",
         "compression",
         "kwargs",
     ]
@@ -48,6 +49,7 @@ def test_full_connect_keeps_every_keyword_and_default():
         "page_rows": PAGE_ROWS,
         "memory_limit": None,
         "metadata": None,
+        "control": None,
         "compression": None,
     }
     for name, default in expected.items():

@@ -61,6 +61,8 @@ from streamcast_client._errors import (
 )
 from streamcast_client._protocol import (
     EARLIEST,
+    KINDS,
+    control_frame,
     decode,
     decode_publish,
     decode_publish_seq,
@@ -2558,6 +2560,8 @@ class StreamHandle:
         connection: Peer,
         requested: int | None,
         where: Where | None = None,
+        *,
+        control: bool = False,
     ) -> None:
         """Attach one subscriber and serve it until the connection ends.
 
@@ -2573,6 +2577,14 @@ class StreamHandle:
         there is no second implementation and nothing to diverge — and see
         `_log.replay` for why the first replayed row is checked before it is
         filtered.
+
+        **`control` is whether the connection selected `CONTROL`.** Its
+        greeting then lists the kinds this broker sends, and its pump sends
+        `{"control":"replay_end","end_offset":frontier}` between the replay
+        and the live queue. The frame is encoded here from the same
+        `frontier` local the greeting and the replay range use, so the three
+        cannot disagree, and it means the I2 partition: nothing below
+        `frontier` that this subscriber has not already been sent.
         """
         predicate = None
         terms = None
@@ -2634,9 +2646,11 @@ class StreamHandle:
                     metadata_hint=self.metadata_uri,
                     stream_id=self._stream_id,
                     where=dict(where) if where is not None else None,
+                    control=sorted(KINDS) if control else None,
                 )
             )
-            await subscriber.run(replay)
+            mark = control_frame("replay_end", end_offset=frontier) if control else None
+            await subscriber.run(replay, mark)
         finally:
             self._subscribers.discard(subscriber)
             if replay is not None:

@@ -36,6 +36,12 @@ msgspec is measured at 20.4x stdlib for encode and 12.9x for decode on a
 six-column trade row (0.285 us against 5.815). At stdlib speed the encode
 would cost more than the Parquet read it rides on.
 
+**A control frame is an object.** A subscriber that offers the `CONTROL`
+subprotocol is also sent JSON objects naming their kind between the rows —
+`{"control":"replay_end","end_offset":1861}` — and the greeting lists the
+kinds; one that does not offer it is sent none. A row is an array, so the two
+never need telling apart by anything but their shape.
+
 **A subscribe is a URL, not a handshake.** The stream is the path and the
 resume point is `?offset=`, so subscribing is the WebSocket open and there is
 no round trip in front of the data. The price is that a refusal has to be a
@@ -46,7 +52,7 @@ close code (see `_errors.Close`) rather than a reply; the return is the
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import msgspec
@@ -55,7 +61,7 @@ from streamcast_client import _filter
 from streamcast_client._errors import CommitFailed, ProtocolError, Rejected, SequenceGap
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
 _ENCODER: Final = msgspec.json.Encoder()
 _DECODER: Final = msgspec.json.Decoder()
@@ -97,6 +103,38 @@ EARLIEST: Final = 0
 default and nothing is ever assigned 0 — so it is a value the offset space
 already reserves, and it orders correctly against every real offset. A
 negative offset is refused rather than being given a second meaning.
+"""
+
+
+CONTROL: Final = "streamcast.control.1"
+"""The WebSocket subprotocol a subscriber offers to receive control frames.
+
+A control frame is a JSON object, `{"control": kind, ...fields}`, that the
+server sends in order with the rows on one subscription and that is not a
+row: `replay_end` says where the replay ended (`docs/SPEC.md` §2). One token
+for the whole convention rather than one per kind, because RFC 6455 lets a
+server select at most ONE subprotocol per connection, so a token per feature
+could never be combined with a second. A new kind is a new value of
+`"control"` under this same token; the `.1` changes only if an existing
+kind's meaning changes or a kind needs the client to act on the wire.
+
+A subprotocol rather than a query parameter, so a broker from before it
+ignores the offer and opens as today: a Python client then reads an empty
+`control_kinds` rather than a refusal. A browser's `WebSocket` instead fails
+the open (1006) when it offered a protocol and none was selected, which is
+why SPEC §2 gives a raw reader its fallback.
+"""
+
+ControlKind = Literal["replay_end"]
+"""A control frame's kind that this build reads, as `connect(control=)` names it."""
+
+KINDS: Final[frozenset[str]] = frozenset({"replay_end"})
+"""Every kind in `ControlKind`: what `connect(control=)` accepts, and what a
+broker of this build lists in a selected greeting's `"control"`.
+
+A reader skips a kind it does not find here — the rule that lets a later
+broker add one without a new token — and the Python client also skips a kind
+here that its caller did not ask for.
 """
 
 
@@ -252,6 +290,54 @@ def decode(frame: str | bytes) -> tuple[int | None, int | None, dict[str, object
     return offset, ts, message
 
 
+def control_frame(kind: str, **fields: object) -> bytes:
+    """A control frame, as the bytes the server sends: `{"control": kind, ...}`.
+
+    The one encoder, so the kind is always the first key and a raw reader
+    sees `{"control":"replay_end","end_offset":1861}` exactly as SPEC §2
+    prints it.
+    """
+    return _ENCODER.encode({"control": kind, **fields})
+
+
+def parse_control(frame: str | bytes) -> tuple[str, dict[str, object]]:
+    """A control frame, as `(kind, fields)`, or `ProtocolError`.
+
+    Read only for a frame `decode` refused as not a row, which on a
+    connection that selected `CONTROL` is where a control frame lands: it
+    comes once per subscription, so it is parsed a second time here rather
+    than every row paying for a branch in `decode`. A kind this build knows
+    has its fields checked; a kind it does not know is returned unchecked,
+    for the caller to skip.
+    """
+    try:
+        fields = _DECODER.decode(frame)
+    except msgspec.DecodeError as exc:
+        msg = f"a data frame is not JSON: {frame[:120]!r}"
+        raise ProtocolError(msg) from exc
+
+    if not isinstance(fields, dict):
+        msg = f"a frame is neither a row nor a control frame: {frame[:120]!r}"
+        raise ProtocolError(msg)
+
+    kind = fields.pop("control", None)
+    if not isinstance(kind, str):
+        msg = f"an object frame names no control kind: {frame[:120]!r}"
+        raise ProtocolError(msg)
+
+    if kind == "replay_end":
+        if "end_offset" not in fields:
+            msg = "replay_end carries no end_offset"
+            raise ProtocolError(msg)
+
+        end = fields["end_offset"]
+        if end is not None and (isinstance(end, bool) or not isinstance(end, int)):
+            msg = f"replay_end's end_offset is {end!r:.40}, not an integer or null"
+            raise ProtocolError(msg)
+
+    return kind, fields
+
+
 @dataclass(frozen=True, slots=True)
 class Greeting:
     """What the server says before the first message, and the only reply there is.
@@ -357,6 +443,15 @@ class Greeting:
     `last_seq`, which landed. None on every other greeting.
     """
 
+    control: frozenset[str] = frozenset()
+    """The control kinds this connection will be sent, or empty.
+
+    A broker lists them only on a connection that selected `CONTROL`, and
+    the client reads them only there: a greeting from any other connection
+    has none, whatever it says. A kind may be listed that this build does
+    not know (a newer broker's), and is skipped when it arrives.
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class PublisherMark:
@@ -380,6 +475,7 @@ def greeting(
     where: dict[str, object] | None = None,
     metadata_hint: str | None = None,
     publisher: dict[str, object] | None = None,
+    control: Collection[str] | None = None,
 ) -> str:
     """The greeting, as the JSON that goes on the wire.
 
@@ -397,6 +493,10 @@ def greeting(
     `publisher` is `{id, last_seq, last_offset}` on an exactly-once
     publisher's greeting, and the key is absent from every other: a greeting
     nobody asked a new field of is byte for byte what it was.
+
+    `control` is the list of control kinds this broker sends, given only on
+    a subscribe that selected `CONTROL`; absent otherwise, for the same
+    reason.
     """
     fields: dict[str, object] = {
         "streamcast": VERSION,
@@ -413,6 +513,9 @@ def greeting(
     }
     if publisher is not None:
         fields["publisher"] = publisher
+
+    if control is not None:
+        fields["control"] = list(control)
 
     return _ENCODER.encode(fields).decode()
 
@@ -469,7 +572,15 @@ def parse_greeting(frame: str | bytes) -> Greeting:
         durable=bool(fields.get("durable", False)),
         group_commit=bool(fields.get("group_commit", False)),
         publisher=_mark(fields.get("publisher")),
+        control=_kinds(fields.get("control")),
     )
+
+
+def _kinds(raw: object) -> frozenset[str]:
+    if not isinstance(raw, list):
+        return frozenset()
+
+    return frozenset(kind for kind in raw if isinstance(kind, str))
 
 
 def _mark(raw: object) -> PublisherMark | None:
@@ -806,6 +917,9 @@ def subscribe_path(name: str, offset: int | None) -> str:
 
 __all__ = [
     "CLOSE_REASON_LIMIT",
+    "CONTROL",
+    "ControlKind",
+    "KINDS",
     "EARLIEST",
     "MAX_PUBLISHER_ID_BYTES",
     "VERSION",
@@ -822,10 +936,12 @@ __all__ = [
     "Greeting",
     "Publish",
     "check_publisher_id",
+    "control_frame",
     "decode",
     "encode",
     "encode_projected",
     "greeting",
+    "parse_control",
     "parse_greeting",
     "parse_refusal",
     "parse_subscribe",

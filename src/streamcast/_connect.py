@@ -6,10 +6,10 @@ archive readers or their dependencies. Construction performs no I/O.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from litelink import S3Options
-from streamcast_client._client import _UNSET, Connector
+from streamcast_client._client import _UNSET, Connector, Control, Item, Row
 from streamcast_client._cursor import Cursor
 
 from streamcast._catchup import CATCH_UP_RETRIES, CatchUp
@@ -18,12 +18,14 @@ from streamcast._published import check_memory_limit
 from streamcast._remote import UPLOAD_EVERY, RemoteCursor
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from os import PathLike
 
     from streamcast_client._filter import Where
+    from streamcast_client._protocol import ControlKind
 
 
-class connect(Connector):  # noqa: N801 — mirrors `websockets.connect`
+class connect(Connector[Item]):  # noqa: N801 — mirrors `websockets.connect`
     """Open a subscription. Awaitable, and an async context manager.
 
         async with streamcast.connect(uri, offset=123) as stream: ...
@@ -87,12 +89,64 @@ class connect(Connector):  # noqa: N801 — mirrors `websockets.connect`
     cannot be read raises `CatchUpUnavailable` HERE, at `connect`, with a
     message naming what was tried and what to change. See `_catchup`.
 
+    **`control=` adds the server's control frames, in order with the rows,**
+    for the kinds named: `{"replay_end"}` yields one `ReplayEnd` between the
+    replay and the first live row. The element type is then
+    `Row | Control`, and `Subscription.control_kinds` says which kinds this
+    broker sends — empty from a broker that predates them. Under
+    `catch_up=True` the rows from the published tables come first, then the
+    server's replay, then the mark with the live connection's `end_offset`.
+
     Every other keyword goes to `websockets.connect` unchanged. `compression`
     defaults to None for the same reason the broker is run with uvicorn's
     `ws_per_message_deflate=False`.
     """
 
     __slots__ = ()
+
+    @overload
+    def __init__(
+        self: connect[Row],
+        uri: str,
+        *,
+        offset: int | None | object = ...,
+        cursor: str | PathLike[str] | None = ...,
+        cursor_uri: str | None = ...,
+        s3_options: S3Options | None = ...,
+        upload_every: float = ...,
+        where: Where | None = ...,
+        catch_up: bool = ...,
+        catch_up_retries: int = ...,
+        page_bytes: int | None = ...,
+        page_rows: int | None = ...,
+        memory_limit: str | None = ...,
+        metadata: str | None = ...,
+        control: None = None,
+        compression: str | None = ...,
+        **kwargs: Any,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: connect[Row | Control],
+        uri: str,
+        *,
+        offset: int | None | object = ...,
+        cursor: str | PathLike[str] | None = ...,
+        cursor_uri: str | None = ...,
+        s3_options: S3Options | None = ...,
+        upload_every: float = ...,
+        where: Where | None = ...,
+        catch_up: bool = ...,
+        catch_up_retries: int = ...,
+        page_bytes: int | None = ...,
+        page_rows: int | None = ...,
+        memory_limit: str | None = ...,
+        metadata: str | None = ...,
+        control: Collection[ControlKind],
+        compression: str | None = ...,
+        **kwargs: Any,
+    ) -> None: ...
 
     def __init__(
         self,
@@ -110,6 +164,7 @@ class connect(Connector):  # noqa: N801 — mirrors `websockets.connect`
         page_rows: int | None = PAGE_ROWS,
         memory_limit: str | None = None,
         metadata: str | None = None,
+        control: Collection[ControlKind] | None = None,
         compression: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -148,6 +203,7 @@ class connect(Connector):  # noqa: N801 — mirrors `websockets.connect`
             where=where,
             recovery=recovery,
             mirror=mirror,
+            control=control,
             compression=compression,
             **kwargs,
         )

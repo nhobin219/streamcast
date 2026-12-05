@@ -24,6 +24,21 @@ last handled offset on disk and resumes one above it. Recovery from published
 tables and a remote cursor are injected through protocols by the full
 `streamcast.connect` in `_connect`.
 
+**`control=` adds the server's control frames to the iteration**, in order
+with the rows, for the kinds the caller names:
+
+    async with streamcast.connect(uri, offset=1, control={"replay_end"}) as sub:
+        async for item in sub:
+            match item:
+                case ReplayEnd(end_offset=end): ...   # the replay is over
+                case (offset, ts, message): ...
+
+Opted into by the `streamcast.control.1` subprotocol (`_protocol.CONTROL`).
+A broker that does not select it leaves `control_kinds` empty and sends
+rows as today, so a caller asks the subscription what it will get rather than
+catching an exception from an older broker. Without `control=` the element
+type, the bytes and the per-row path are exactly what they were.
+
 **The second deviation is that there is no `send`.** A subscription is
 read-only, and rather than carrying a `send` that raises, it does not have
 one — the same reason litelink's read handles are not writable handles with
@@ -35,8 +50,9 @@ process; a remote publisher is an open question, not an omission (`docs/SPEC.md`
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, TypeVar, overload
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from websockets.asyncio.client import ClientConnection
@@ -58,8 +74,12 @@ from streamcast_client._errors import (
     TooSlow,
 )
 from streamcast_client._protocol import (
+    CONTROL,
+    KINDS,
+    ControlKind,
     Greeting,
     decode,
+    parse_control,
     parse_greeting,
     parse_refusal,
     stream_name,
@@ -75,6 +95,41 @@ if TYPE_CHECKING:
 
 Row = tuple[int | None, int | None, dict[str, object]]
 """`(offset, ts, row)`, as `recv` returns it."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayEnd:
+    """The replay is over: `{"control":"replay_end","end_offset":N}` on the wire.
+
+    Yielded once, in order, between the last replayed row and the first live
+    one, to a subscription that asked for it with `control={"replay_end"}`
+    from a broker that lists it in `control_kinds`. It comes whether or not
+    any replayed row matched `where=`, and right after the greeting on a
+    live-only subscribe.
+
+    **What it means: this subscription will receive no row below
+    `end_offset` that it has not already received.** `end_offset` is the
+    greeting's `end_offset`, the frontier the server read as it attached this
+    subscriber, and None on a stream with no log. It is not a count, and not
+    the last offset delivered: a restore fence or a filter can leave the
+    replay's last row far below it.
+
+    A connection that ends before it never sent it, so its absence means the
+    replay is not known to be complete, whatever closed the connection. It
+    moves neither `Subscription.offset` nor the cursor: those are the last
+    row the caller was handed, and a cursor advanced past rows a filter
+    skipped would be ahead of the work (AGENTS.md, rule 9).
+    """
+
+    end_offset: int | None
+
+
+Control = ReplayEnd
+"""Every control item a subscription can yield. A union once there is a
+second kind; a caller matches on the class, never on this alias."""
+
+Item = TypeVar("Item")
+"""What a subscription yields: `Row`, or `Row | Control` with `control=`."""
 
 BATCH: Final = 500
 """`recv_many`'s and `batches`' default `limit`: rows in one batch at most.
@@ -281,16 +336,23 @@ class Mirror(Protocol):
     def stop(self) -> None: ...
 
 
-class Subscription:
-    """A live subscription. Async-iterable, read-only, and offset-aware."""
+class Subscription(Generic[Item]):
+    """A live subscription. Async-iterable, read-only, and offset-aware.
+
+    Yields `Row`s, and with `connect(control=...)` the requested `Control`
+    items among them, in the order the server sent them.
+    """
 
     __slots__ = (
         "_ahead",
+        "_below",
         "_catcher",
         "_connection",
+        "_control",
         "_cursor",
         "_inbound",
         "_info",
+        "_marked",
         "_offset",
         "_prelude",
         "_received",
@@ -305,8 +367,17 @@ class Subscription:
         stream: str,
         cursor: Cursor | None = None,
         catcher: Prelude | None = None,
+        *,
+        control: frozenset[str] = frozenset(),
     ) -> None:
         self._connection = connection
+        # The kinds the caller asked for. Empty means it did not offer the
+        # subprotocol, and `_read` then takes today's path, frame for frame.
+        self._control = control
+        # Whether `replay_end` has been read, and the floor it set: no row
+        # after it may be below its `end_offset`.
+        self._marked = False
+        self._below: int | None = None
         self._info = info
         self._inbound = _inbound(info)
         self._stream = stream
@@ -331,7 +402,7 @@ class Subscription:
         # first row. Kept rather than cancelled, because a cancelled read of
         # the catch-up rows would end their generator (see `recv_many`). Or a
         # read that failed mid-batch, for the next call to raise.
-        self._ahead: asyncio.Future[Row] | None = None
+        self._ahead: asyncio.Future[Row | ReplayEnd | None] | None = None
 
     def __repr__(self) -> str:
         return (
@@ -344,6 +415,19 @@ class Subscription:
         """What the server said at subscribe: its frontier, the replay range,
         and whether its offsets survive a restart."""
         return self._info
+
+    @property
+    def control_kinds(self) -> frozenset[str]:
+        """The control kinds this connection is sent, from its greeting.
+
+        Empty when the subprotocol was not selected — no `control=`, or a
+        broker from before it, or a proxy that dropped the request header —
+        so a caller that needs `replay_end` checks for it here and decides
+        what to do without it. Only the kinds that are both listed here and
+        asked for are yielded; anything else is skipped. Under a catch-up,
+        the probe's answer until the live connection opens, then its own.
+        """
+        return self._info.control
 
     @property
     def pending(self) -> bool:
@@ -396,8 +480,8 @@ class Subscription:
         details, and anything else this class deliberately does not wrap."""
         return self._live()
 
-    async def recv(self) -> Row:
-        """The next `(offset, ts, row)`.
+    async def recv(self) -> Item:
+        """The next `(offset, ts, row)`, or a requested `Control` item.
 
         `ts` is `streamcast_ts`, when the server took the row, in UTC
         microseconds — on a live frame, a replayed one and a caught-up one
@@ -413,11 +497,16 @@ class Subscription:
         if self._cursor is not None:
             self._cursor.save(self._unsaved)
 
-        row = await self._take()
-        self._offset = self._unsaved = row[0]
-        return row
+        # `Any`: inside, an item is `Row | ReplayEnd`; which of the two a
+        # caller sees is `connect`'s overloads' to say, by `control=`.
+        item: Any = await self._take()
+        if self._control and type(item) is ReplayEnd:
+            return item
 
-    async def recv_many(self, limit: int = BATCH) -> list[Row]:
+        self._offset = self._unsaved = item[0]
+        return item
+
+    async def recv_many(self, limit: int = BATCH) -> list[Item]:
         """At least one row, then every row already arrived, up to `limit`.
 
             async for batch in stream.batches():
@@ -437,6 +526,10 @@ class Subscription:
         is asked for, never sooner: a consumer whose handler raises re-reads
         the whole batch. If the connection ends partway, the rows read before
         it are returned, and the next call raises the refusal.
+
+        **A control item ends its batch**, as its last element, so no batch
+        spans it: the rows before `ReplayEnd` are the replay's and the next
+        batch is live.
         """
         if limit < 1:
             msg = f"limit={limit}: a batch holds at least one row"
@@ -445,8 +538,8 @@ class Subscription:
         if self._cursor is not None:
             self._cursor.save(self._unsaved)
 
-        batch = [await self._take()]
-        while len(batch) < limit:
+        batch: list[Any] = [await self._take()]
+        while len(batch) < limit and type(batch[-1]) is not ReplayEnd:
             if self._prelude is None:
                 # From the socket, whether a row has arrived is a look at
                 # `websockets`' queue — no task and no turn of the loop, which
@@ -458,14 +551,19 @@ class Subscription:
                     break
 
                 try:
-                    batch.append(await self._read())
+                    item = await self._read()
                 except Exception as exc:  # noqa: BLE001 — raised by the next call
-                    failed: asyncio.Future[Row] = (
+                    failed: asyncio.Future[Row | ReplayEnd | None] = (
                         asyncio.get_running_loop().create_future()
                     )
                     failed.set_exception(exc)
                     self._ahead = failed
                     break
+
+                # None is a control frame skipped: look at the queue again
+                # rather than wait for a frame that may not be there.
+                if item is not None:
+                    batch.append(item)
 
                 continue
 
@@ -482,12 +580,16 @@ class Subscription:
                 self._ahead = ahead
                 break
 
-            batch.append(ahead.result())
+            if (item := ahead.result()) is not None:
+                batch.append(item)
 
-        self._offset = self._unsaved = batch[-1][0]
+        rows = batch if type(batch[-1]) is not ReplayEnd else batch[:-1]
+        if rows:
+            self._offset = self._unsaved = rows[-1][0]
+
         return batch
 
-    async def batches(self, limit: int = BATCH) -> AsyncIterator[list[Row]]:
+    async def batches(self, limit: int = BATCH) -> AsyncIterator[list[Item]]:
         """`recv_many` as a loop: batches until an ordinary close, as iterating
         the subscription yields rows until one."""
         while True:
@@ -501,8 +603,8 @@ class Subscription:
 
             yield batch
 
-    async def _take(self) -> Row:
-        """The next row for the caller: a read already started, or a new one.
+    async def _take(self) -> Row | ReplayEnd:
+        """The next item for the caller: a read already started, or a new one.
 
         A refusal is built HERE, at delivery, rather than where the read
         failed: its resume point is the last row the caller was given, and
@@ -510,7 +612,11 @@ class Subscription:
         """
         ahead, self._ahead = self._ahead, None
         try:
-            return await (ahead if ahead is not None else self._read())
+            item = await (ahead if ahead is not None else self._read())
+            while item is None:
+                item = await self._read()
+
+            return item
         except ConnectionClosed as exc:
             refusal = _refusal(exc, stream=self._stream, offset=self._offset)
             if refusal is None:
@@ -518,8 +624,12 @@ class Subscription:
 
             raise refusal from None
 
-    async def _read(self) -> Row:
-        """Read one row, from the catch-up or the socket. Delivers nothing.
+    async def _read(self) -> Row | ReplayEnd | None:
+        """Read one frame, from the catch-up or the socket. Delivers nothing.
+
+        A row, a requested control item, or None for a control frame that is
+        skipped — None rather than a loop here, so `recv_many` can look at
+        the queue again instead of waiting for a frame that may not come.
 
         Checks the order and advances `_received`; `_offset`, the cursor and
         a refusal belong to the caller's side, `recv` and `recv_many`.
@@ -544,7 +654,20 @@ class Subscription:
         # `decode=False`: a data frame is a TEXT frame of JSON, and msgspec
         # parses the bytes directly — no `str` built only to be parsed.
         frame = await self._live().recv(decode=False)
-        offset, ts, row = decode(frame)
+        try:
+            offset, ts, row = decode(frame)
+        except ProtocolError:
+            # **A control frame is an object, which `decode` refuses as not a
+            # row**, and it is read again here rather than branched on per
+            # row: it comes once per subscription, and a branch in the row
+            # path cost every row of every subscriber (measured at ~100 ns
+            # of a ~1.9 us `recv`). Without `control=` the refusal stands,
+            # as it always has for an object frame.
+            if not self._control:
+                raise
+
+            return self._controlled(frame)
+
         # Binary columns arrive as text in their encoding, and a row that
         # came out of the published tables by catch-up carries bytes: decoded here so
         # the consumer cannot tell which source a row came from.
@@ -587,11 +710,22 @@ class Subscription:
         # legitimate GAPS (a `restore` fences 2**20 of them, or 2**40 with no
         # WAL replica), so a jump
         # forward is ordinary and only a step backwards is wrong.
+        #
+        # And the mark: `replay_end` raises `_received` to one below its
+        # `end_offset`, so a row below it after the mark fails here, with no
+        # compare of its own on the row path.
         if (
             offset is not None
             and self._received is not None
             and offset <= self._received
         ):
+            if self._below is not None and offset < self._below:
+                msg = (
+                    f"received offset {offset} after replay_end said nothing "
+                    f"below {self._below} was still to come"
+                )
+                raise ProtocolError(msg)
+
             msg = (
                 f"offsets must increase within a subscription; received "
                 f"{offset} after {self._received}"
@@ -601,10 +735,64 @@ class Subscription:
         self._received = offset
         return offset, ts, row
 
+    def _controlled(self, frame: bytes) -> ReplayEnd | None:
+        """A control frame: the item to yield, None to skip it, or `ProtocolError`.
+
+        A kind this build does not know is skipped — the rule that lets a
+        later broker add one — and so is a known kind the caller did not ask
+        for, so `offset, ts, msg = item` is never handed a kind it never
+        asked for. A known kind is still checked when it is skipped: a
+        malformed or impossible frame is a broker or a proxy to distrust
+        either way.
+        """
+        # Parsed first, so a frame that is no control frame at all is
+        # reported as that rather than as one sent without the selection.
+        kind, fields = parse_control(frame)
+        if self._live().subprotocol != CONTROL:
+            # The broker selected nothing, or a proxy dropped the response
+            # header and the broker selected it anyway. Either way the frames
+            # are not what this connection agreed to read.
+            msg = (
+                f"a control frame on a connection that did not select "
+                f"{CONTROL}: {frame!r:.120}"
+            )
+            raise ProtocolError(msg)
+
+        if kind not in KINDS:
+            return None
+
+        raw = fields["end_offset"]
+        end = raw if isinstance(raw, int) else None
+        if self._marked:
+            msg = f"a second replay_end (end_offset={end}) on one subscription"
+            raise ProtocolError(msg)
+
+        if end != self._info.end_offset:
+            msg = (
+                f"replay_end's end_offset is {end}, but the greeting's is "
+                f"{self._info.end_offset}"
+            )
+            raise ProtocolError(msg)
+
+        self._marked = True
+        self._below = end
+        if end is not None:
+            # Every row from here on is at or above `end`: see `_read`.
+            self._received = max(end - 1, self._received or 0)
+
+        if kind not in self._control:
+            return None
+
+        if kind not in self._info.control:
+            msg = f"{kind} arrived, but the greeting did not list it"
+            raise ProtocolError(msg)
+
+        return ReplayEnd(end)
+
     def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> Row:
+    async def __anext__(self) -> Item:
         """Stops on an ordinary close; raises on anything else.
 
         Same contract as iterating a `websockets` connection — a normal
@@ -745,7 +933,7 @@ async def _discard(connection: ClientConnection) -> None:
         return
 
 
-class Connector:
+class Connector(Generic[Item]):
     """Subscription lifetime with optional, already built recovery and mirror.
 
     The socket and local cursor need no archive reader. Keeping those capabilities
@@ -753,6 +941,7 @@ class Connector:
     """
 
     __slots__ = (
+        "_control",
         "_cursor",
         "_kwargs",
         "_offset",
@@ -774,9 +963,16 @@ class Connector:
         where: Where | None = None,
         recovery: Recovery | None = None,
         mirror: Mirror | None = None,
+        control: Collection[ControlKind] | None = None,
         compression: str | None = None,
         **kwargs: Any,
     ) -> None:
+        self._control = _requested(control, kwargs)
+        if self._control:
+            # Offered on every handshake of this subscription, catch-up's
+            # probe and join included, since each goes through `_handshake`.
+            kwargs["subprotocols"] = [CONTROL]
+
         self._uri = uri
         # `Any`, so the checker resolves `**self._kwargs` against
         # `websockets.connect`'s very precise signature rather than against a
@@ -816,7 +1012,13 @@ class Connector:
         target = _with_where(_with_offset(self._uri, offset), self._where)
         connection = await _ws_connect(target, **self._kwargs)
         try:
-            return connection, parse_greeting(await connection.recv())
+            info = parse_greeting(await connection.recv())
+            if info.control and connection.subprotocol != CONTROL:
+                # A list on a connection that selected nothing is not this
+                # connection's to act on; see `Greeting.control`.
+                info = replace(info, control=frozenset())
+
+            return connection, info
 
         except ConnectionClosed as closed:
             refusal = _refusal(closed, stream=self._stream, offset=None)
@@ -872,7 +1074,7 @@ class Connector:
         # stream" — which is why `None` is not the default.
         return self._offset if isinstance(self._offset, int) else None
 
-    async def _open(self) -> Subscription:
+    async def _open(self) -> Subscription[Item]:
         """Connect, then read the greeting before handing anything back.
 
         The greeting is awaited here rather than lazily on the first message,
@@ -895,12 +1097,19 @@ class Connector:
                 refusal, self._handshake, self._resolved
             )
             subscription = Subscription(
-                None, catcher.info, self._stream, self._cursor, catcher
+                None,
+                catcher.info,
+                self._stream,
+                self._cursor,
+                catcher,
+                control=self._control,
             )
             self._subscription = subscription
 
         else:
-            subscription = Subscription(connection, info, self._stream, self._cursor)
+            subscription = Subscription(
+                connection, info, self._stream, self._cursor, control=self._control
+            )
             self._subscription = subscription
 
         if self._remote is not None:
@@ -911,7 +1120,7 @@ class Connector:
     def __await__(self):  # noqa: ANN204 — an awaitable's own protocol
         return self._open().__await__()
 
-    async def __aenter__(self) -> Subscription:
+    async def __aenter__(self) -> Subscription[Item]:
         return await self._open()
 
     async def __aexit__(
@@ -938,16 +1147,90 @@ class Connector:
         await self._subscription.close()
 
 
+def _requested(
+    control: Collection[ControlKind] | None, kwargs: Mapping[str, Any]
+) -> frozenset[str]:
+    """`control=`, checked: the kinds asked for, or empty for none.
+
+    Refused at `connect` rather than at the first frame: a kind this build
+    does not know would never be yielded, and the caller waiting for it
+    would wait for ever. `subprotocols=` beside it is refused rather than
+    merged, because the server selects ONE subprotocol, and a list holding
+    both a caller's own token and `CONTROL` leaves which one was selected
+    to a broker that knows nothing of the caller's.
+    """
+    if control is None:
+        return frozenset()
+
+    if isinstance(control, str):
+        msg = f"control= is a collection of kinds, e.g. {{{control!r}}}, not a str"
+        raise TypeError(msg)
+
+    if "subprotocols" in kwargs:
+        msg = (
+            f"control= offers the {CONTROL} subprotocol itself; "
+            f"it cannot be combined with subprotocols="
+        )
+        raise TypeError(msg)
+
+    kinds = frozenset(control)
+    if not kinds:
+        msg = "control= names no kind; leave it out to ask for none"
+        raise ValueError(msg)
+
+    unknown = kinds - KINDS
+    if unknown:
+        msg = (
+            f"unknown control kind(s): {', '.join(sorted(unknown))}; "
+            f"this build reads {', '.join(sorted(KINDS))}"
+        )
+        raise ValueError(msg)
+
+    return kinds
+
+
+@overload
+def connect(
+    uri: str,
+    *,
+    offset: int | None | object = ...,
+    cursor: str | PathLike[str] | None = ...,
+    where: Where | None = ...,
+    control: None = None,
+    compression: str | None = ...,
+    **kwargs: Any,
+) -> Connector[Row]: ...
+
+
+@overload
+def connect(
+    uri: str,
+    *,
+    offset: int | None | object = ...,
+    cursor: str | PathLike[str] | None = ...,
+    where: Where | None = ...,
+    control: Collection[ControlKind],
+    compression: str | None = ...,
+    **kwargs: Any,
+) -> Connector[Row | Control]: ...
+
+
 def connect(
     uri: str,
     *,
     offset: int | None | object = _UNSET,
     cursor: str | PathLike[str] | None = None,
     where: Where | None = None,
+    control: Collection[ControlKind] | None = None,
     compression: str | None = None,
     **kwargs: Any,
-) -> Connector:
+) -> Connector[Any]:
     """Open a socket subscription with an optional local cursor.
+
+    `control=` names the control kinds to receive in order with the rows,
+    `{"replay_end"}` in this release; the subscription then yields
+    `Row | Control`, and `Subscription.control_kinds` says which kinds this
+    broker sends. Without it the subscription yields `Row`, as before.
 
     Archive recovery and cursor shipping belong to the full `streamcast.connect`.
     Reject their keywords here before websocket passthrough can defer the error.
@@ -971,9 +1254,10 @@ def connect(
         offset=offset,
         cursor=Cursor(cursor) if cursor is not None else None,
         where=where,
+        control=control,
         compression=compression,
         **kwargs,
     )
 
 
-__all__ = ["Subscription", "connect"]
+__all__ = ["Control", "ReplayEnd", "Subscription", "connect"]

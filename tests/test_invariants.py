@@ -106,6 +106,45 @@ def test_attaching_reads_the_frontier_with_nothing_in_between():
     )
 
 
+def test_the_replay_end_is_sent_between_the_replay_and_the_live_queue():
+    """The `replay_end` mark's order.
+
+    `Subscriber.pump` is the connection's one writer after the greeting, so
+    the mark is ordered by where it sits in that one function: after the
+    loop that sends the replay, before the loop that drains the live queue,
+    and nowhere else. Sent from anywhere else — inside either loop, or
+    through the queue — it can precede a replayed row or follow a live one,
+    and only under a publish that lands mid-replay. `serve_subscriber`
+    builds it from the frontier it reads at the I2 join, which
+    `test_attaching_reads_the_frontier_with_nothing_in_between` holds.
+    """
+    body = function(_subscriber, "Subscriber", "pump").body
+    replaying = [
+        index
+        for index, statement in enumerate(body)
+        if isinstance(statement, ast.If)
+        and any(isinstance(child, ast.AsyncFor) for child in statement.body)
+    ]
+    live = [
+        index
+        for index, statement in enumerate(body)
+        if isinstance(statement, ast.While)
+    ]
+    assert len(replaying) == 1, "the replay is sent from one loop"
+    assert len(live) == 1, "the live queue is drained by one loop"
+
+    between = [ast.unparse(statement) for statement in body[replaying[0] + 1 : live[0]]]
+    assert between == [
+        "if mark is not None:\n    await self._connection.send(mark, text=True)"
+    ], f"between the replay and the live queue: {between!r}"
+    uses = [
+        node
+        for node in ast.walk(ast.Module(body=body, type_ignores=[]))
+        if isinstance(node, ast.Name) and node.id == "mark"
+    ]
+    assert len(uses) == 2, "the mark is read nowhere but its one send"
+
+
 def test_offering_a_frame_never_awaits_and_never_raises_queue_full():
     """`StreamHandle.send` depends on all of it: `offer` is called in a loop over
     every subscriber, and one that blocked or raised would break the loop

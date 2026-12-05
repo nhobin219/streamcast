@@ -51,6 +51,7 @@ RELEASES = (
     "0.30.1",
     "0.30.2",
     "0.30.3",
+    "0.31.0",
 )
 """Releases this build may meet during a rolling upgrade (CHANGELOG, 0.20.1).
 
@@ -232,6 +233,43 @@ class TestThisClient:
         # and this client opens the hint.
         assert report["greeting_version"] == 4
         assert report["metadata"].endswith("/trades.metadata/version-hint.text")
+
+    def test_control_against_an_older_server_opens_with_no_kinds(
+        self, release, tmp_path
+    ):
+        """A subscriber that asks for control frames, against every release
+        before them: the release selects nothing, so the subscription opens
+        with `control_kinds` empty and reads the rows it always did, with no
+        control item among them."""
+        _version, python = release
+        process = subprocess.Popen(
+            [python, "-I", str(PEER), "server", str(tmp_path / "data")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert process.stdout is not None
+            uri = process.stdout.readline().strip()
+
+            async def attempt() -> tuple[str | None, frozenset[str], list]:
+                async with streamcast.connect(
+                    uri, offset=streamcast.EARLIEST, control={"replay_end"}
+                ) as sub:
+                    got = [
+                        await asyncio.wait_for(sub.recv(), 10) for _ in range(SEALED)
+                    ]
+                    return sub.connection.subprotocol, sub.control_kinds, got
+
+            selected, kinds, got = asyncio.run(attempt())
+        finally:
+            process.communicate(timeout=60)
+
+        assert process.returncode == 0
+        assert selected is None
+        assert kinds == frozenset()
+        assert [item[0] for item in got] == list(range(1, SEALED + 1))
 
 
 class TestThisServer:
