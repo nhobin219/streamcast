@@ -196,24 +196,13 @@ ALARM, and UNKNOWN, EVALUABLE, UNKNOWN as one UNKNOWN.
 
 Delivery is the `Notifier` seam: `async send(notice)`, raising `NotifyFailed`.
 `LogNotifier` writes notices to the log. An outside liveness check is the `Liveness`
-seam: `async beat(now)`, called at most once a minute, only after an evaluation in which
-every rule was evaluated, only while no rule has been blind for `unknown_after`
-evaluations in a row or more, and only while no
-notice has waited more than two minutes. So a rule that stays blind stops the beat as
-well as notifying, and the beat resumes at the first evaluation in which every rule is
-definite, warming up, or blind for fewer evaluations than that. The beat never asks
-whether the broker is connected: a `stale` rule
-reads a broker outage definitely, as BREACH, and keeps it. `NoLiveness` does nothing. Implementations for a cloud live in a module of their own
-(`aws`, below), so the rest of the code does not change between clouds.
-
-Seed warm-up is exempt from the beat's blindness count only when the sole
-UNKNOWN cause is the settled window or increase baseline crossing the epoch's
-coverage start, and the newest accepted matching row is within `max_lag` of now.
-It ends at the latest at coverage start + `period × of` + one `period` for
-`increase` + `max_lag`, derived per rule without a setting. Missing or stalled
-input, clock faults and series or bucket overflow count from their first UNKNOWN
-evaluation, even during warm-up. `[UNKNOWN]` and `[EVALUABLE]` notices keep their
-existing timing, including warm-up.
+seam: `async beat(now)`, called at most once a minute, after a tick in which
+every rule was evaluated and while no notice has waited more than two minutes.
+The beat reads no verdict or broker state. A rule's blindness is reported by its
+`[UNKNOWN]` notice; if that notice cannot be delivered, the pending-notice bound
+stops the beat too. `NoLiveness` does nothing. Implementations for a cloud live
+in a module of their own (`aws`, below), so the rest of the code does not change
+between clouds.
 
 ## How it follows a stream
 
@@ -333,9 +322,8 @@ EKS); nothing reads or holds a key.
 - **`CloudWatchLiveness`** (`--liveness cloudwatch`) puts `Alive = 1` in namespace
   `Watch/Alerter`, dimension `Alerter = sortie`, once a minute. It needs
   `cloudwatch:PutMetricData`. The alerter beats only after an evaluation in which every
-  rule was evaluated, not while a rule has been blind for `unknown_after`
-  evaluations, and not while a notice has waited more than two minutes, so an alarm on
-  the metric's `SampleCount` says "not evaluating, blind, or not delivering". It never
+  rule was evaluated and while no notice is overdue. An outside alarm watching
+  the metric's `SampleCount` says "not evaluating every rule, or not delivering". It never
   depends on the broker's connection. The region is the topic's when one is given.
 
 A refusal leaves the seam as the error's class and HTTP status, never AWS's message,

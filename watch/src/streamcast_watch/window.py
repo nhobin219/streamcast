@@ -291,8 +291,6 @@ class Buckets(Evidence):
         """Bucket indexes a refused series had a row in."""
 
         self.fault_until: float | None = None
-        self.newest: float | None = None
-        """Newest accepted matching stamp in this epoch, for warm-up progress."""
         self._series: dict[bytes, Held] = {}
         self._warned_cap = False
 
@@ -348,9 +346,6 @@ class Buckets(Evidence):
             held = Held(point.series.label(), {})
             self._series[key] = held
 
-        self.newest = max(
-            -math.inf if self.newest is None else self.newest, min(point.at, now)
-        )
         summary = held.buckets.get(k)
         if summary is None:
             held.buckets[k] = Summary(
@@ -503,9 +498,6 @@ class Window:
         (`Coverage.new_epoch`). A resume after a drop is gapless, says
         nothing, and keeps the epoch."""
         self.coverage.new_epoch(seeded=seeded)
-        for w in self._watched:
-            if isinstance(w.evidence, Buckets):
-                w.evidence.newest = None
 
     def trim(self, now: float) -> None:
         for w in self._watched:

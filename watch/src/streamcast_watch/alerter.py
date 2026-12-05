@@ -72,21 +72,11 @@ is at least once. All of this assumes one alerter per stream at a time
 (one replica, replaced with `Recreate`): two would each restore the other's
 silence and both notify.
 
-**The liveness beat says rules are being evaluated, and can be.** It is sent
-from the evaluation loop, after an evaluation in which every rule was
-evaluated and no rule has been blind for `unknown_after` evaluations in a
-row or more. Bounded seed warm-up with advancing matching input is exempt
-from blindness, while [UNKNOWN] and [EVALUABLE] notices keep their timing.
-A process that is alive
-but not evaluating (waiting for the replay or `restore_within`, or stuck)
-does not beat, and neither does one with a rule that has been blind that
-long, so the outside alarm says what [UNKNOWN] says even if no one reads
-it. The beat resumes at the first evaluation in which every rule is
-definite, warming up, or blind for fewer evaluations than that. It does not
-read the
-broker's connection: a rule that is definite without the broker (`Stale`
-reading an outage as BREACH) keeps the beat, since the outage is what the
-alerter exists to report.
+**The liveness beat says every rule was evaluated and notices are delivered.**
+It follows an evaluate-and-deliver pass, while no notice has waited longer
+than `overdue`. It reads no verdict or broker state: a rule's inability to
+decide is reported by its own [UNKNOWN] notice. If that notice cannot be
+delivered, the pending-notice bound stops the beat too.
 """
 
 from __future__ import annotations
@@ -97,6 +87,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from streamcast_watch.liveness import due
 from streamcast_watch.notify import Notice, NotifyFailed, State
 from streamcast_watch.rules import Finding, Verdict, stamp
 
@@ -127,9 +118,6 @@ class _Status:
 
     unknown_run: int = 0
     """UNKNOWN verdicts in a row."""
-
-    blind_run: int = 0
-    """Consecutive UNKNOWN evaluations excluding bounded warm-up."""
 
     unknown_said: bool = False
     """Whether an [UNKNOWN] went out for the current run."""
@@ -212,14 +200,6 @@ class Alerter:
         never by `restore_within` alone."""
         return self._announcements is None or stream in self._restored
 
-    def blind(self) -> bool:
-        """Whether a rule has been blind for `unknown_after` evaluations in
-        a row or more, excluding bounded warm-up, which withholds the beat."""
-        return any(
-            status.blind_run >= self._settings.unknown_after
-            for status in self._status.values()
-        )
-
     async def tick(self, now: float) -> None:
         for window in self._windows.values():
             window.trim(now)
@@ -234,7 +214,14 @@ class Alerter:
 
         await self._deliver(now)
         self.last_tick = now
-        if evaluated and not self.blind():
+        if due(
+            now,
+            evaluated=evaluated,
+            oldest_pending=min((entry.since for entry in self._pending), default=None),
+            last_beat=self._last_beat,
+            beat_every=self._settings.beat_every,
+            overdue=self._settings.overdue,
+        ):
             await self._beat(now)
 
     def _restore(self, stream: str, now: float) -> bool:
@@ -309,7 +296,6 @@ class Alerter:
         if finding.verdict is Verdict.UNKNOWN:
             status.ok_since = None
             status.unknown_run += 1
-            status.blind_run = 0 if finding.warmup else status.blind_run + 1
             if (
                 status.unknown_run >= self._settings.unknown_after
                 and not status.unknown_said
@@ -320,7 +306,6 @@ class Alerter:
             return
 
         status.unknown_run = 0
-        status.blind_run = 0
         if status.unknown_said:
             status.unknown_said = False
             self._queue(rule, "EVALUABLE", finding, now)
@@ -437,14 +422,5 @@ class Alerter:
                 )
 
     async def _beat(self, now: float) -> None:
-        if self.overdue(now):
-            return
-
-        if (
-            self._last_beat is not None
-            and now - self._last_beat < self._settings.beat_every
-        ):
-            return
-
         await self._liveness.beat(now)
         self._last_beat = now

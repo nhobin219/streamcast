@@ -9,13 +9,6 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## Unreleased
 
-### Fixed
-
-- The watch liveness beat exempts bounded seed warm-up only while matching input
-  advances within `max_lag`; sustained blindness still stops it, and UNKNOWN
-  notices retain their timing. Long-period restart rules can fill their history
-  after a re-seed without falsely paging the outside watchdog.
-
 ### Added
 
 - **`streamcast-watch`, a subscriber that alerts on stream rules** (`watch/`, a third
@@ -90,12 +83,11 @@ there was nothing to have changed from. Everything above it is ordinary.
   `sns:Publish` on that topic) and `CloudWatchLiveness` (`--liveness cloudwatch`,
   `Watch/Alerter` `Alive = 1` with `Alerter = sortie`, needing
   `cloudwatch:PutMetricData`). A failure leaves the seam as the error's class and HTTP
-  status, never AWS's message, and no log line holds the topic's ARN. The alerter now
-  beats only after an evaluation in which every rule was evaluated, and not while any
-  rule has been UNKNOWN for `unknown_after` evaluations or more (the count that sends
-  `[UNKNOWN]`), so a rule that stays blind stops the outside watchdog's beat; it
-  resumes when every rule is definite again. A `stale` rule reading a broker outage
-  is definite and keeps the beat.
+  status, never AWS's message, and no log line holds the topic's ARN. The alerter
+  beats only after a tick in which every rule was evaluated and while no notice
+  has waited longer than `overdue`. It reads no verdict or broker state: a
+  rule's blindness is reported by its `[UNKNOWN]` notice. An undelivered notice
+  stops the beat through the pending-notice bound.
 - **A restart does not notify twice.** After an ALARM or OK is delivered the alerter
   publishes `watch.alert.announced` (1 or 0, per rule) to the rule's stream, and again
   every minute. A stream is restored only when its replay ends: every rule announced

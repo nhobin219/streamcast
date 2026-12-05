@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import subprocess
 import sys
 from pathlib import Path
+
+from streamcast_watch import liveness
 
 SOURCE = Path(__file__).parents[1] / "src" / "streamcast_watch"
 AWS = ("boto3", "botocore", "aiobotocore", "s3transfer")
@@ -65,3 +68,24 @@ except aws.AwsUnavailable as exc:
     assert (
         done.stdout.strip() == "the AWS seam needs boto3: install streamcast-watch[aws]"
     )
+
+
+def test_the_beat_reads_no_finding():
+    """Adding findings or importing Verdict must violate this boundary."""
+    assert list(inspect.signature(liveness.due).parameters) == [
+        "now",
+        "evaluated",
+        "oldest_pending",
+        "last_beat",
+        "beat_every",
+        "overdue",
+    ]
+    tree = ast.parse((SOURCE / "liveness.py").read_text())
+    modules = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            modules.append(node.module or "")
+        elif isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+
+    assert not any(module.split(".")[-1] in {"rules", "window"} for module in modules)

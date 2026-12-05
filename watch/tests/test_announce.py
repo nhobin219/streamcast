@@ -503,7 +503,7 @@ def advance(process: Restarted, t: float) -> None:
     process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
 
 
-async def test_long_seeded_warmup_keeps_beating_and_notices():
+async def test_a_long_seeded_rule_keeps_the_beat_and_says_unknown():
     process = warming(Settings())
     for t in range(0, 2401, 15):
         if t % 60 == 0:
@@ -519,72 +519,73 @@ async def test_long_seeded_warmup_keeps_beating_and_notices():
     assert [n.at - T0 for n in process.notices.sent] == [285, 2160]
 
 
-async def test_stalled_warmup_counts_blindness_from_max_lag():
-    settings = Settings(max_skew=0)
-    process = warming(settings)
-    for t in range(0, 1201, 15):
-        if t <= 120 and t % 60 == 0:
+async def test_reseeds_never_touch_the_beat():
+    """Restoring the blind gate must stop this never-definite rule's beat."""
+    process = warming(Settings())
+    for t in range(0, 21601, 15):
+        if t and t % 1200 == 0:
+            process.window.new_epoch(seeded=True)
+
+        if t % 60 == 0:
             advance(process, t)
 
-        # Other matched traffic keeps stream coverage current after this input stalls.
-        series = Series(
-            names.ANNOUNCED, names.ALERTER, ((names.RULE, process.rule.name),)
-        )
-        process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
         await process.alerter.tick(T0 + t)
-        blind_at = 120 + settings.max_lag + 15 * settings.unknown_after
-        assert process.alerter.blind() == (t >= blind_at)
 
-    assert process.beats.at[-1] == T0 + 660
+    assert process.beats.at == [T0 + t for t in range(0, 21601, 60)]
     assert process.subjects() == ["[UNKNOWN] SortieBrokerRestarting"]
+    assert [n.at - T0 for n in process.notices.sent] == [285]
 
 
-async def test_seed_unknown_past_history_bound_counts_as_blind():
-    settings = Settings(max_skew=0, max_lag=60, unknown_after=4)
-    process = warming(settings, points=1, replay_at=T0)
-    # This alignment leaves the increase baseline crossing low until t=2400.
-    # The derived bound is low + 7*300 + 60 = T0+2160.
-    for t in range(0, 2401, 15):
-        advance(process, t)
+async def test_a_one_point_hour_rule_keeps_the_beat():
+    """The old warm-up gate must introduce its 3120 s gap here."""
+    rule = Threshold(
+        name="Hot",
+        stream=STREAM,
+        match=Match(name="target"),
+        reduce="increase",
+        op="above",
+        value=0,
+        period=3600,
+        points=1,
+        of=1,
+    )
+    process = Restarted(rule, settings=Settings())
+    process.window.new_epoch(seeded=True)
+    process.replay(firing=False)
+    for t in range(0, 11401, 15):
+        if t % 60 == 0:
+            advance(process, t)
+
         await process.alerter.tick(T0 + t)
-        if t == 2160:
-            assert process.rule.holds(process.window, T0 + t).warmup
 
-        if t == 2175:
-            finding = process.rule.holds(process.window, T0 + t)
-            assert finding.verdict is Verdict.UNKNOWN
-            assert not finding.warmup
-
-        if t == 2220:
-            assert process.alerter.blind()
-
-    assert process.beats.at[-1] == T0 + 2400
-    assert T0 + 2220 not in process.beats.at
+    assert process.beats.at == [T0 + t for t in range(0, 11401, 60)]
+    assert process.subjects() == ["[UNKNOWN] Hot", "[EVALUABLE] Hot"]
+    assert [n.at - T0 for n in process.notices.sent] == [285, 10860]
 
 
-async def test_warmup_does_not_exempt_faults_caps_or_other_rules_input():
-    for cause in ("clock", "cap", "other"):
-        process = warming(Settings(max_series=1))
-        advance(process, 0)
-        series = Series(process.rule.match.name, None, (("pod", "second"),))
-        if cause == "clock":
-            process.window.add(Point(T0, T0 + 100, series, 0), T0)
-        elif cause == "cap":
-            process.window.add(Point(T0, T0, series, 0), T0)
+async def test_a_quiet_series_keeps_the_beat():
+    """The old warm-up gate must introduce its 1620 s gap here."""
+    rule = Threshold(
+        name="Hot",
+        stream=STREAM,
+        match=Match(name="target"),
+        reduce="max",
+        op="above",
+        value=0,
+        period=300,
+        points=2,
+        of=6,
+    )
+    process = Restarted(rule, settings=Settings())
+    process.window.new_epoch(seeded=True)
+    process.replay(firing=False)
+    for t in range(0, 2401, 15):
+        if t % 60 == 0:
+            series = Series(names.ANNOUNCED, names.ALERTER, ((names.RULE, "Hot"),))
+            process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
 
-        for t in range(360, 661, 15):
-            if cause == "other":
-                # Announcements advance stream coverage but not this rule's input.
-                series = Series(
-                    names.ANNOUNCED, names.ALERTER, ((names.RULE, process.rule.name),)
-                )
-                process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
-            elif t % 60 == 0:
-                advance(process, t)
+        await process.alerter.tick(T0 + t)
 
-            finding = process.rule.holds(process.window, T0 + t)
-            assert finding.verdict is Verdict.UNKNOWN
-            assert not finding.warmup, cause
-            await process.alerter.tick(T0 + t)
-
-        assert process.alerter.blind(), cause
+    assert process.beats.at == [T0 + t for t in range(0, 2401, 60)]
+    assert process.subjects() == ["[UNKNOWN] Hot", "[EVALUABLE] Hot"]
+    assert [n.at - T0 for n in process.notices.sent] == [285, 1860]

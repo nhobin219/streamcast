@@ -12,12 +12,11 @@ what to install.
 * **`CloudWatchLiveness`** puts one data point, `Alive = 1` in namespace
   `Watch/Alerter` with dimension `Alerter = sortie`, at each beat
   (`cloudwatch:PutMetricData`). The alarm `WatchAlerterSilent` watches its
-  `SampleCount`: the alerter beats only after an evaluation of every rule and
-  while no rule has sustained inability to decide (bounded, advancing seed
-  warm-up excepted) and no notice is overdue (`Alerter`). It never beats
-  from a timer of its own, so the alarm says "not evaluating, blind, or not
-  delivering". Stale-only rules remain definite through a broker outage
-  and keep the beat.
+  `SampleCount`: the alerter beats only after evaluating every rule and
+  while no notice is overdue (`Alerter`). It never beats from a timer of
+  its own, so the alarm says "not evaluating every rule, or not delivering".
+  Rule blindness is reported by [UNKNOWN]; the beat reads no verdict or
+  broker state.
 
 **Credentials are the default chain's**: in EKS, Pod Identity (boto3 1.34.41
 and later). Nothing here reads or holds a key.

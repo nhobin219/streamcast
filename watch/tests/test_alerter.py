@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import pytest
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.announce import StreamAnnouncer
@@ -419,16 +420,7 @@ def announced(rule: Rule, w: Window, notifier: Recording, beats: Beats) -> Alert
     )
 
 
-async def test_sustained_unknown_stops_the_beat_until_it_ends():
-    """The review's reproduction (finding 1): a real `Threshold` (`max above
-    1`, 1 of 5 one-minute buckets) over a stream that delivers nothing,
-    announcements on and every notice delivered, ticked every 15 s from
-    60 s to 3660 s. It beats while the UNKNOWN run is shorter than
-    `unknown_after`, and not from the evaluation that sends [UNKNOWN] on:
-    5 beats, not 61. Rows return: the first definite verdict sends
-    [EVALUABLE] and the beat resumes at once. Falsified by beating after
-    any evaluation of every rule, whatever its verdict (61 beats)."""
-    settings = Settings()
+async def unknown_for_ever(*, refusing: bool = False):
     rule = Threshold(
         name="Hot",
         stream="m",
@@ -442,7 +434,7 @@ async def test_sustained_unknown_stops_the_beat_until_it_ends():
     )
     w = window(rule)
     w.replayed = True
-    notifier = Recording()
+    notifier = Recording(failures=10**6 if refusing else 0)
     beats = Beats()
     a = announced(rule, w, notifier, beats)
     now = T0 + 60
@@ -450,17 +442,23 @@ async def test_sustained_unknown_stops_the_beat_until_it_ends():
         await a.tick(now)
         now += 15
 
-    blind = T0 + 60 + 15 * (settings.unknown_after - 1)
-    assert subjects(notifier) == ["[UNKNOWN] Hot"]
-    assert notifier.sent[0].at == blind
-    assert beats.at == [t for t in (T0 + 60 * k for k in range(1, 6)) if t < blind]
+    assert beats.at == [T0 + t for t in range(60, 421 if refusing else 3661, 60)]
+    if refusing:
+        assert subjects(notifier) == []
+        assert [n.subject for n in a.pending] == ["[UNKNOWN] Hot"]
+    else:
+        assert subjects(notifier) == ["[UNKNOWN] Hot"]
+        assert notifier.sent[0].at == T0 + 345
 
-    series = Series("target", None, ())
-    w.add(Point(now, now, series, 0), now)
-    await a.tick(now)
-    assert rule.holds(w, now).verdict is Verdict.OK
-    assert subjects(notifier) == ["[UNKNOWN] Hot", "[EVALUABLE] Hot"]
-    assert beats.at[-1] == now
+
+async def test_a_rule_unknown_for_ever_is_said_once_and_keeps_the_beat():
+    """The blind gate or suppressing UNKNOWN notices must fail this."""
+    await unknown_for_ever()
+
+
+async def test_an_undelivered_unknown_stops_the_beat():
+    """Ignoring UNKNOWN pending age or overdue must leave extra beats."""
+    await unknown_for_ever(refusing=True)
 
 
 async def test_a_stale_only_alerter_beats_with_the_broker_gone():
@@ -481,3 +479,24 @@ async def test_a_stale_only_alerter_beats_with_the_broker_gone():
 
     assert subjects(notifier) == ["[ALARM] Silent"]
     assert beats.at == [T0 + 60 * k for k in range(1, 61)]
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        (Verdict.BREACH,),
+        (Verdict.OK,),
+        (Verdict.UNKNOWN,),
+        (Verdict.UNKNOWN,) * 19 + (Verdict.OK,),
+        (Verdict.UNKNOWN, Verdict.OK),
+    ],
+)
+async def test_the_beat_reads_no_verdict(sequence):
+    """Restoring not self.blind() must fail the perpetual UNKNOWN case."""
+    rule = scripted(lambda now: sequence[int((now - T0) / 15) % len(sequence)])
+    beats = Beats()
+    a = alerter(rule, window(rule), Recording(), beats)
+    for t in range(0, 3601, 15):
+        await a.tick(T0 + t)
+
+    assert beats.at == [T0 + t for t in range(0, 3601, 60)]
