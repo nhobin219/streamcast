@@ -173,11 +173,16 @@ async def test_a_browser_reader_falls_back_on_a_broker_without_control(node):
     That broker selects nothing, as Starlette's `accept()` without a
     subprotocol does; the scripted one here does the same through
     `websockets`, which is all the handshake is about. The browser fails the
-    first connection with 1006 before it opens, and the reader connects once
-    more without the token and reads the rows.
+    first connection before it opens, and the reader connects once more
+    without the token and reads the rows.
 
-    Falsified by dropping the reconnect from the SPEC's sketch: the reader
-    timed out on the failed connection.
+    CI runs Node 22, whose `WebSocket` reports that failure as an `error`
+    and never a `close`; Node 24, like a browser, follows it with a close.
+
+    Falsified on Node 22 and 24 by dropping the reconnect from the SPEC's
+    sketch (the reader timed out on the failed connection), on Node 22 by
+    dropping its `onerror` (the same), and on Node 24 by dropping the
+    once-only guard (it reconnected twice, on the error and on the close).
     """
 
     async def old_broker(connection):

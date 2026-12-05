@@ -363,9 +363,13 @@ protocols and was answered with none, so it closes with 1006, before
 `open`, with no reason — what a network error looks like. **A reader whose
 connection fails like that against an older broker reconnects once without
 the subprotocol, and treats that broker as sending no control frames for
-that connection.** A page served by its own broker never meets this. As a
-sketch, which `tests/test_node.py` runs verbatim in Node's `WebSocket`, a new
-broker and an old one:
+that connection.** A page served by its own broker never meets this. The
+sketch acts on whichever of `error` and `close` comes first before `open`,
+once: a browser fires both, and Node 22's `WebSocket` fires only the
+`error`. A connection cannot close before it opens for any reason but a
+failed handshake, so an unreachable broker is retried once too, and fails
+the same way. `tests/test_node.py` runs the sketch verbatim in Node's
+`WebSocket`, against a new broker and an old one:
 
 ```js
 const CONTROL = "streamcast.control.1";
@@ -375,12 +379,18 @@ function subscribe(url, { onGreeting, onRow, onControl }) {
   const open = (protocols) => {
     const ws = new WebSocket(url, protocols);
     let opened = false;
+    let retried = false;
     let greeting;
-    ws.onopen = () => (opened = true);
-    ws.onclose = (event) => {
+    const fallBack = () => {
       // An older broker selects nothing, and the browser fails the handshake.
-      if (!opened && event.code === 1006 && protocols.length > 0) open([]);
+      if (!opened && !retried && protocols.length > 0) {
+        retried = true;
+        open([]);
+      }
     };
+    ws.onopen = () => (opened = true);
+    ws.onerror = fallBack; // Node 22 reports only this
+    ws.onclose = fallBack; // a browser follows it with a close, 1006
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
       if (greeting === undefined) {
