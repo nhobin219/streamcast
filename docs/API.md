@@ -2671,17 +2671,34 @@ follows the streams a rules file names, keeps in memory a bounded reduction of t
 rows each rule matches (never the rows), and sends one notice when a rule starts to
 hold and one when it clears, and one when a rule cannot be evaluated for long enough
 to say so. [`watch/README.md`](../watch/README.md) has the rules file and the
-reasoning. It is not yet released: `streamcast-watch` ships with the release after the
-Kubernetes publisher and the AWS seams land.
+reasoning. Its other command, `publish`, writes what the Kubernetes API says of a
+list of workloads to a metrics stream. It is not yet released: no release workflow
+builds `streamcast-watch` or publishes its image (`docker/watch.Dockerfile`, which CI
+builds on every pull request), and how they are published is still to be decided.
 
 ```
-streamcast-watch alert --rules PATH --broker ws://HOST:PORT [--notifier log]
+streamcast-watch alert --rules PATH --broker ws://HOST:PORT [--notifier log|sns]
+                       [--topic-arn ARN] [--liveness none|cloudwatch] [--health-port 8080]
+streamcast-watch publish --targets PATH --broker ws://HOST:PORT --stream NAME
+                         [--health-port 8080]
+streamcast-watch notify-test [--notifier log|sns] [--topic-arn ARN]
 streamcast-watch spec --stream NAME
 ```
 
+`--notifier`, `--topic-arn` and `--liveness` default to `STREAMCAST_WATCH_NOTIFIER`,
+`STREAMCAST_WATCH_TOPIC_ARN` and `STREAMCAST_WATCH_LIVENESS`. `alert` and `publish`
+serve `GET /healthz` on `--health-port` (0 for none, at most 65535). No argument
+error repeats the refused value, `--health-port`'s included.
+
 `alert` checks the whole rules file and builds its rules before it connects. A file it
-cannot build, a threshold whose ring needs more than `max_buckets` included, exits
-with status 2 and names the rule and the field. It then follows `<broker>/<stream>`
+cannot build, a threshold whose ring needs more than `max_buckets` and a stale rule
+whose `keep_firing_for` is shorter than its `after` included, exits with status 2 and
+names the rule and the field, never the value.
+
+**One alerter per stream at a time is a prerequisite**: run `alert` as one replica,
+replaced with `strategy: Recreate`. Nothing coordinates two alerters on a stream; each
+would restore before the other announced, both would notify, and each would publish
+its own announced state over the other's. It then follows `<broker>/<stream>`
 for each stream the rules name and evaluates every 15 seconds until SIGTERM. `spec`
 prints `{"NAME": {"name": "NAME", "schema": ...}}` with
 `streamcast_watch.otel.METRICS_SCHEMA`, the OTel metrics schema's one home, which
@@ -2690,15 +2707,26 @@ prints `{"NAME": {"name": "NAME", "schema": ...}}` with
 ```python
 streamcast_watch.RulesFile.load(path) -> RulesFile          # raises RulesError
 streamcast_watch.build_rules(rules_file, settings) -> list[Rule]  # the one factory
-streamcast_watch.build_windows(rules, settings, started) -> dict[str, Window]
+streamcast_watch.build_windows(rules, settings, started, *, extra=None) -> dict[str, Window]
 streamcast_watch.Follower(uri, window, names, settings, *, clock=time.time,
                           connect=streamcast_client.connect, sleep=asyncio.sleep)
 streamcast_watch.Alerter(rules, windows, views, notifier, liveness, settings, *,
-                         clock=time.time, sleep=asyncio.sleep)
+                         clock=time.time, sleep=asyncio.sleep, announcements=None)
 streamcast_watch.Settings(replay_rows=5_000, max_skew=15.0, max_lag=300.0,
                           unknown_after=20, max_series=64, max_buckets=256,
                           evaluate_every=15.0, backoff_min=1.0, backoff_max=30.0,
-                          retry_max=120.0, beat_every=60.0, overdue=120.0)
+                          retry_max=120.0, beat_every=60.0, overdue=120.0,
+                          restore_within=60.0, announce_every=60.0,
+                          healthy_within=45.0)
+streamcast_watch.StreamAnnouncer(rules, sinks, *, every=60.0, clock=time.time)
+streamcast_watch.StreamSink(uri, *, publish=streamcast_client.publish, timeout=10.0)
+streamcast_watch.TargetsFile.load(path) -> TargetsFile        # raises TargetsError
+streamcast_watch.WorkloadPublisher(targets, kube, sink, settings, *, clock=time.time,
+                                   monotonic=time.monotonic, sleep=asyncio.sleep)
+streamcast_watch.PublisherSettings(every=60.0, cut=45.0, healthy_within=150.0)
+streamcast_watch.KubeApi.in_cluster() -> KubeApi              # raises KubeError
+streamcast_watch.aws.SnsNotifier.new(topic_arn)               # the `aws` extra
+streamcast_watch.aws.CloudWatchLiveness.new(region)
 streamcast_watch.Window(watched, *, max_skew, max_lag, started)
 streamcast_watch.Watched(rule, match, evidence)
 ```
@@ -2725,17 +2753,25 @@ streamcast_watch.Watched(rule, match, evidence)
   `epoch`, `low`, `max_at` and `high = max_at − 2·max_skew`; every row observed after
   `low` and before `high` has been delivered. `add` checks every row against
   `max_skew` three ways (publisher against broker, broker ahead of receipt, broker
-  stepping back); a row that fails is not reduced and the rules it reaches are
-  undecidable for one ring span. A row without `streamcast_ts` is dropped. `live` says
-  whether the follower is past its replay, for `describe` only. Nothing is written to
-  disk.
+  stepping back); a row that fails is not reduced, and no bucket of the rules it
+  reaches is complete for one ring span: they read OK on nothing, and BREACH only
+  where held rows already breach a subset-safe reduction (`min below`, `max above`). A row without `streamcast_ts` is dropped. `live` says
+  whether the follower is past its replay, for `describe` only; `replayed` says a
+  replay has ended since the window started, and stays set through later drops.
+  Nothing is written to disk.
 - **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
   service, attribute equalities), `says`, `keep_firing_for`, `evidence(settings)`,
   and `holds(window, now) -> Finding`, whose `verdict` is a **`Verdict`**: `BREACH`,
-  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN. A subclass registered with
-  `@register("kind")` is a `kind:` in rules files. **`Stale`** is BREACH when no
-  matching row was taken within `after`, measured from the window's start until one
-  arrives, else OK; never UNKNOWN. **`Threshold`** reads two windows of `of` buckets,
+  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN, and `clears`, false for an OK that
+  may not run a FIRING rule's clear timer. A subclass registered with
+  `@register("kind")` is a `kind:` in rules files; its classmethod `check(options,
+  keep_firing_for)` refuses, at load, options that do not fit the clear delay.
+  **`Stale`** is BREACH when no matching row was taken within `after`, measured from
+  the window's start until one arrives, else OK; never UNKNOWN. Its OK `clears` only
+  once a row taken after the window's start has arrived, so a rule restored FIRING
+  stays firing through an unchanged outage; and its `keep_firing_for` must be at least
+  its `after`, since an OK holds for `after` past the newest row whether or not another
+  arrives. **`Threshold`** reads two windows of `of` buckets,
   one ending with the bucket holding `now` and one ending at the last full bucket
   before `min(now, high)`. It is BREACH when either has `points` breach buckets (a
   bucket breaches on held rows for `min below` and `max above`, and otherwise only
@@ -2751,9 +2787,37 @@ streamcast_watch.Watched(rule, match, evidence)
   `unknown_after` UNKNOWN evaluations in a row it sends one `[UNKNOWN]`, and the next
   BREACH or OK one `[EVALUABLE]`. At most four notices per rule wait. It
   delivers pending notices in order and beats liveness at most every `beat_every`,
-  and not while a notice has waited longer than `overdue`. `run()` ticks every
-  `evaluate_every`.
+  and only after a tick in which every rule was evaluated and while no
+  notice has waited longer than `overdue`. The pure `liveness.due(now, *,
+  evaluated, oldest_pending, last_beat, beat_every, overdue)` decides this
+  cadence without reading findings or broker state. A rule's blindness is told
+  by its `[UNKNOWN]` notice; if undelivered, that notice stops the beat through
+  the pending-notice bound. `run()` ticks every `evaluate_every`.
+- **`Alerter(announcements=)`** (a `StreamAnnouncer`) restores a stream once its
+  window's replay has ended (`Window.replayed`), and only then: each rule the stream
+  last announced FIRING, and not announced since by this process, becomes FIRING, and
+  an ALARM this process queued for it and has not delivered is withdrawn.
+  `restored(stream)` says whether that has happened. If the replay has not ended
+  `restore_within` after the start, the stream's rules are evaluated anyway, in
+  fallback, which is not a restore: the announcer holds what is delivered and
+  publishes nothing until the replay ends, however late, and then reconciles. An
+  ALARM delivered in fallback may repeat an earlier process's: that is the
+  at-least-once case. It hands each delivered ALARM and OK to the announcer, which
+  publishes `watch.alert.announced` (1 or 0, attribute `watch.rule`) for a restored
+  stream after the delivery and every `announce_every`. A tick in which a rule waited
+  sends no liveness beat.
 - **`Notifier`**: `async send(notice: Notice) -> None`, raising `NotifyFailed`,
-  whose message names a status and never a body. `LogNotifier` logs.
-  **`Liveness`**: `async beat(now) -> None`; `NoLiveness` does nothing.
+  whose message names a status and never a body. `LogNotifier` logs;
+  **`aws.SnsNotifier`** publishes to an SNS topic, raising `NotifyFailed` with the
+  error's class and HTTP status only. **`Liveness`**: `async beat(now) -> None`;
+  `NoLiveness` does nothing; **`aws.CloudWatchLiveness`** puts `Watch/Alerter`
+  `Alive = 1` (`Alerter = sortie`) and never raises. `streamcast_watch.aws` is the
+  only module that imports boto3.
+- **`WorkloadPublisher.run()`** reads each target in a `TargetsFile` through a
+  `KubeApi` (GET only, the mounted token read per request, the mounted CA required,
+  10 s and 8 MiB per response, errors by status) every `every`, cut at `cut`, and
+  sends one batch through a `Sink`: `watch.target.serving`,
+  `k8s.service.endpoint.count`, `k8s.container.restart.count`, and `watch.heartbeat`
+  only when every target was read. A batch the sink refuses (`SendFailed`) is
+  dropped and logged once while it fails the same way.
 

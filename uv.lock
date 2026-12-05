@@ -2130,7 +2130,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "ruff" },
     { name = "s3fs" },
-    { name = "streamcast-watch" },
+    { name = "streamcast-watch", extra = ["aws"] },
     { name = "ty" },
 ]
 
@@ -2159,7 +2159,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.3" },
     { name = "ruff", specifier = ">=0.15.0" },
     { name = "s3fs", specifier = ">=2024.6.0" },
-    { name = "streamcast-watch", editable = "watch" },
+    { name = "streamcast-watch", extras = ["aws"], editable = "watch" },
     { name = "ty", specifier = ">=0.0.15" },
 ]
 

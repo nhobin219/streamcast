@@ -291,3 +291,87 @@ def test_settings_refuse_without_repeating_the_value(field):
         Settings(**{field: value})
 
     assert "987654321" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "field"),
+    [
+        ("after: 3m", f"after: '{'9' * 400}m'", "after"),
+        ("period: 1m", f"period: '{'9' * 400}m'", "period"),
+        ("keep_firing_for: 10m", "keep_firing_for: 9000h", "keep_firing_for"),
+        ("below: 1", "below: .nan", "below"),
+        ("below: 1", "below: .inf", "below"),
+        ("below: 1", "below: -.inf", "below"),
+        ("below: 1", f"below: {'9' * 400}", "below"),
+        ("above: 0", "above: .NaN", "above"),
+    ],
+    ids=lambda value: value[:24],
+)
+def test_refuses_non_finite_and_overflowing_numbers(tmp_path, before, after, field):
+    """A duration of 400 nines reads as infinity, `.nan` makes every
+    comparison false, and a 400-digit integer cannot become a float: each is
+    refused at load, naming the field and never the value, rather than
+    crashing a notice or silently never breaching. Falsified by dropping the
+    finite checks in `rules.duration` and `rules.finite`: the durations and
+    `.nan` built, and the 400-digit `below` raised OverflowError."""
+    assert before in D3
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, D3.replace(before, after, 1))
+
+    assert f"field {field!r}" in str(refused.value)
+    assert "999" not in str(refused.value) and "nan" not in str(refused.value).lower()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 10**400])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_skew",
+        "max_lag",
+        "evaluate_every",
+        "overdue",
+        "restore_within",
+        "replay_rows",
+    ],
+)
+def test_settings_refuse_non_finite_numbers(field, value):
+    """NaN passes every `<` and `<=` check, so each field is checked finite
+    first. Falsified by removing that loop: NaN settings built."""
+    with pytest.raises(ValueError, match=f"^{field} must be a finite number$"):
+        Settings(**{field: value})
+
+
+STALE = """
+rules:
+  - {name: Silent, kind: stale, stream: m, after: AFTER, KEEP
+     match: {name: watch.heartbeat}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("after", "keep"),
+    [("3m", "keep_firing_for: 30s,"), ("10m", "")],
+    ids=["shorter", "default"],
+)
+def test_refuses_a_stale_rule_that_clears_sooner_than_it_fires(tmp_path, after, keep):
+    """A `Stale` rule reads OK for `after` past its newest row whether or
+    not another arrives, so a `keep_firing_for` shorter than `after` lets
+    an outage that never ended send OK. Refused at load, naming the rule
+    and both fields and neither value; the default clear delay (5m) is
+    refused under an `after` of 10m. Falsified by removing the check."""
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, STALE.replace("AFTER", after).replace("KEEP", keep))
+
+    message = str(refused.value)
+    assert "rule 'Silent'" in message
+    assert "field 'keep_firing_for'" in message
+    assert "'after'" in message
+    assert after not in message and "30s" not in message and "5m" not in message
+
+
+def test_a_stale_rule_that_clears_no_sooner_than_it_fires_loads(tmp_path):
+    for keep in ("keep_firing_for: 10m,", "keep_firing_for: 1h,"):
+        rules = load(tmp_path, STALE.replace("AFTER", "10m").replace("KEEP", keep))
+        assert rules.rules[0].name == "Silent"
+
+    assert load(tmp_path, STALE.replace("AFTER", "5m").replace("KEEP", ""))

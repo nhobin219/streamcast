@@ -158,7 +158,10 @@ dev = [
     "opentelemetry-exporter-otlp-proto-http>=1.45.0",
     # The alerter distribution (`watch/`), installed from the workspace: its
     # tests run here, and `examples/otel/` imports the metrics schema from it.
-    "streamcast-watch",
+    # With its `aws` extra, because `watch/tests/test_aws.py` drives the real
+    # boto3 clients under botocore's Stubber rather than relying on whatever
+    # else happens to pull boto3 in.
+    "streamcast-watch[aws]",
 ]
 
 [tool.ruff]

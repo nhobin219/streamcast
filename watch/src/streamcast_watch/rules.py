@@ -61,9 +61,16 @@ class Invalid(ValueError):
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)(s|m|h)$")
 _UNIT = {"s": 1.0, "m": 60.0, "h": 3600.0}
 
+DURATION_MAX: Final = 366 * 86_400.0
+"""The longest duration a rules file may give, a year: past it no time a rule
+derives from one can be written as a date (`stamp`), and no stream this reads
+holds that long a stretch in its replay anyway."""
+
 
 def duration(value: object, field: str) -> float:
-    """`"30s"`, `"3m"` or `"1h"` as seconds, refused unless above zero."""
+    """`"30s"`, `"3m"` or `"1h"` as seconds, refused unless above zero and
+    at most `DURATION_MAX`. A run of digits too long for a float reads as
+    infinity, which is refused here rather than crashing a notice later."""
     found = _DURATION.match(value) if isinstance(value, str) else None
     if found is None:
         raise Invalid(field, "is not a duration such as 30s, 3m or 1h")
@@ -72,7 +79,28 @@ def duration(value: object, field: str) -> float:
     if seconds <= 0:
         raise Invalid(field, "must be above zero")
 
+    if not seconds <= DURATION_MAX:
+        raise Invalid(field, "must be at most a year (366 days)")
+
     return seconds
+
+
+def finite(value: object, field: str) -> float:
+    """A rules file's number as a float, refused unless finite: NaN makes
+    every comparison false, so a threshold on it would never breach, and an
+    integer too large for a float cannot be compared at all."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise Invalid(field, "is not a number")
+
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+
+    if not math.isfinite(number):
+        raise Invalid(field, "is not a finite number")
+
+    return number
 
 
 def stamp(seconds: float) -> str:
@@ -128,6 +156,12 @@ class Finding:
     """For UNKNOWN, each cause that applies: the replay's seed, the series
     cap, a clock fault, or no row for longer than `max_lag`."""
 
+    clears: bool = True
+    """For OK, whether it may run a FIRING rule's clear timer. False when the
+    OK rests on nothing seen since this process started, only on the time
+    since then (`Stale`): it is definite, and still no evidence that what
+    an earlier process announced has ended."""
+
 
 class Rule(ABC):
     """One alert's condition over one stream, and what its notice says."""
@@ -166,6 +200,14 @@ class Rule(ABC):
         Raises `Invalid` naming the field.
         """
 
+    @classmethod  # noqa: B027 — a hook with nothing to check by default
+    def check(cls, options: Mapping[str, Any], keep_firing_for: float) -> None:
+        """The kind's checked options against the shared `keep_firing_for`.
+
+        Raises `Invalid` naming the fields, never their values. None by
+        default.
+        """
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.name!r})"
 
@@ -201,6 +243,19 @@ class Stale(Rule):
     arrives the window's own start stands in for one, so an alerter that can
     read nothing reads as stale `after` its start, and a broker stamp ahead
     of its arrival never makes a row look fresher than when it came.
+
+    **An OK with no row since the start does not clear.** Until a row taken
+    after `window.started` arrives, an OK says only that `after` has not
+    yet passed since this process started; for a rule an earlier process
+    announced FIRING, the outage it announced may be the same one. That OK
+    is `Finding.clears` false, so the alerter keeps the rule FIRING until a
+    row arrives (then `keep_firing_for` of OK clears it) or `after` passes
+    and it reads BREACH again, with no second ALARM.
+
+    **`keep_firing_for` is at least `after`** (`check`, at load). An OK
+    holds for `after` past the newest row whether or not another arrives,
+    so a shorter clear delay lets one row, after an outage that resumes at
+    once, send an OK the next `after` contradicts.
     """
 
     OPTIONS = frozenset({"after"})
@@ -219,6 +274,15 @@ class Stale(Rule):
 
         return {"after": duration(raw["after"], "after")}
 
+    @classmethod
+    def check(cls, options: Mapping[str, Any], keep_firing_for: float) -> None:
+        if keep_firing_for < options["after"]:
+            raise Invalid(
+                "keep_firing_for",
+                "is shorter than 'after'; a stale rule's keep_firing_for, "
+                "given or by default, must be at least its after",
+            )
+
     def holds(self, window: Window, now: float) -> Finding:
         evidence = window.evidence(self.name)
         assert isinstance(evidence, Newest)
@@ -233,6 +297,7 @@ class Stale(Rule):
         return Finding(
             Verdict.BREACH if age >= self.after else Verdict.OK,
             (f"{seen}; {_span(age)} without one, against {_span(self.after)}",),
+            clears=newest is not None and newest > window.started,
         )
 
 
@@ -342,9 +407,7 @@ class Threshold(Rule):
             raise Invalid("below", "give exactly one of below: or above:")
 
         op = ops[0]
-        value = raw[op]
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise Invalid(op, "is not a number")
+        value = finite(raw[op], op)
 
         counts = {}
         for field_name in ("points", "of"):
@@ -363,7 +426,7 @@ class Threshold(Rule):
         return {
             "reduce": reduce,
             "op": op,
-            "value": float(value),
+            "value": value,
             "period": duration(raw.get("period"), "period"),
             **counts,
         }

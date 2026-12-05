@@ -337,7 +337,14 @@ watch/src/streamcast_watch/
     alerter.py      Alerter — evaluation, per-rule state, pending notices
     notify.py       Notifier, Notice, NotifyFailed, LogNotifier
     liveness.py     Liveness, NoLiveness — the alerter's beat to an outside check
-    cli.py          streamcast-watch alert | spec
+    announce.py     StreamAnnouncer — watch.alert.announced, published after delivery
+                    and replayed on start, so a restart does not notify twice
+    sink.py         Sink, StreamSink — one batch, one connection, nothing buffered
+    kube.py         KubeApi — the Kubernetes API, GET only, mounted token and CA
+    publisher.py    WorkloadPublisher, TargetsFile — Kubernetes state as metric rows
+    aws.py          SnsNotifier, CloudWatchLiveness — the only module importing boto3
+    health.py       /healthz, from memory, for both processes' probes
+    cli.py          streamcast-watch alert | publish | notify-test | spec
 src/streamcast/
     _stream.py      StreamHandle — offsets, fan-out, the subscribe partition
     _writer.py      the durable append on a writer thread per stream, and group commit

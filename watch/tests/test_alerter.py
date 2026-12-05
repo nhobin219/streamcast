@@ -9,8 +9,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import pytest
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
+from streamcast_watch.announce import StreamAnnouncer
 from streamcast_watch.config import Settings
 from streamcast_watch.notify import LogNotifier, Notice, NotifyFailed
 from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold, Verdict
@@ -395,3 +397,106 @@ async def test_sustained_unknown_notifies_once_and_recovers():
     assert subjects(notifier) == ["[UNKNOWN] Down", "[EVALUABLE] Down"]
     assert all(sentinel not in n.body for n in notifier.sent)
     assert not a.firing("Down")
+
+
+class Unused:
+    """A sink these tests never reach: the announcer only publishes in its
+    own task, which they do not run."""
+
+    async def send(self, rows: object) -> None:
+        raise AssertionError("nothing is published here")
+
+
+def announced(rule: Rule, w: Window, notifier: Recording, beats: Beats) -> Alerter:
+    """An alerter with announcements, as `cli.alert` builds it."""
+    return Alerter(
+        [rule],
+        {"m": w},
+        {"m": View()},
+        notifier,
+        beats,
+        Settings(),
+        announcements=StreamAnnouncer([rule], {"m": Unused()}),
+    )
+
+
+async def unknown_for_ever(*, refusing: bool = False):
+    rule = Threshold(
+        name="Hot",
+        stream="m",
+        match=Match(name="target"),
+        reduce="max",
+        op="above",
+        value=1.0,
+        period=MINUTE,
+        points=1,
+        of=5,
+    )
+    w = window(rule)
+    w.replayed = True
+    notifier = Recording(failures=10**6 if refusing else 0)
+    beats = Beats()
+    a = announced(rule, w, notifier, beats)
+    now = T0 + 60
+    while now <= T0 + 3660:
+        await a.tick(now)
+        now += 15
+
+    assert beats.at == [T0 + t for t in range(60, 421 if refusing else 3661, 60)]
+    if refusing:
+        assert subjects(notifier) == []
+        assert [n.subject for n in a.pending] == ["[UNKNOWN] Hot"]
+    else:
+        assert subjects(notifier) == ["[UNKNOWN] Hot"]
+        assert notifier.sent[0].at == T0 + 345
+
+
+async def test_a_rule_unknown_for_ever_is_said_once_and_keeps_the_beat():
+    """The blind gate or suppressing UNKNOWN notices must fail this."""
+    await unknown_for_ever()
+
+
+async def test_an_undelivered_unknown_stops_the_beat():
+    """Ignoring UNKNOWN pending age or overdue must leave extra beats."""
+    await unknown_for_ever(refusing=True)
+
+
+async def test_a_stale_only_alerter_beats_with_the_broker_gone():
+    """Stale reads a broker outage definitely, so it keeps the beat: a real
+    `Stale` with announcements, a replay that never ends and no row for an
+    hour. From `restore_within` on it beats every minute, through its
+    ALARM at `after`, to the end. Falsified by gating the beat on a
+    finished replay (no beat at all)."""
+    rule = stale()
+    w = window(rule)
+    notifier = Recording()
+    beats = Beats()
+    a = announced(rule, w, notifier, beats)
+    now = T0
+    while now <= T0 + 3600:
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier) == ["[ALARM] Silent"]
+    assert beats.at == [T0 + 60 * k for k in range(1, 61)]
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        (Verdict.BREACH,),
+        (Verdict.OK,),
+        (Verdict.UNKNOWN,),
+        (Verdict.UNKNOWN,) * 19 + (Verdict.OK,),
+        (Verdict.UNKNOWN, Verdict.OK),
+    ],
+)
+async def test_the_beat_reads_no_verdict(sequence):
+    """Restoring not self.blind() must fail the perpetual UNKNOWN case."""
+    rule = scripted(lambda now: sequence[int((now - T0) / 15) % len(sequence)])
+    beats = Beats()
+    a = alerter(rule, window(rule), Recording(), beats)
+    for t in range(0, 3601, 15):
+        await a.tick(T0 + t)
+
+    assert beats.at == [T0 + t for t in range(0, 3601, 60)]

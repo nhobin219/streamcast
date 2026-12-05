@@ -44,7 +44,8 @@ before the first row's time plus 2S as complete. A resume after a drop says
 nothing: it continues the same gapless delivery. A live-only subscription
 (a stream with no log, so no offset to resume at) starts an epoch every
 time, seeded, because whatever the broker took while it was away is lost.
-`Window.live` says whether the replay is over, for `describe` only.
+`Window.live` says whether the replay is over, for `describe` only;
+`Window.replayed` says that one has ended since the start, and stays set.
 
 **After a drop, resume; after a refusal, re-seed.** A dropped connection
 (`TooSlow`, a broker restart, the network) reconnects with backoff, 1 s
@@ -159,7 +160,7 @@ class Follower:
                 OSError,
                 TimeoutError,
             ) as exc:
-                self._failed(_kind(exc))
+                self._failed(failure_kind(exc))
 
             if self.connected:
                 delay = self._backoff[0]  # it worked for a while: start over
@@ -254,6 +255,7 @@ class Follower:
 
     def _caught_up(self, end: int | None) -> None:
         self.window.live = True
+        self.window.replayed = True
         log.info("%s: replay over at %s; following live", self.uri, end)
 
     def _unreadable(self, offset: int | None) -> None:
@@ -333,7 +335,7 @@ class Follower:
 _REPLAY_REFUSALS = frozenset({"ahead", "too_old", "evicted", "not_durable"})
 
 
-def _kind(exc: BaseException) -> str:
+def failure_kind(exc: BaseException) -> str:
     """A failure as its kind, for a log line and a notice.
 
     Never `str(exc)`: a `ProtocolError` quotes the frame it could not read,
