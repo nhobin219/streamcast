@@ -64,3 +64,37 @@ def test_time_and_point_bounds(caplog):
     newest = w.newest(lambda _s: True)
     assert newest is not None
     assert newest.value == 199
+
+
+def test_time_bound_holds_whatever_order_rows_arrive_in(caplog):
+    """A re-seeded replay delivers rows older than ones already held. The
+    review's case: 90 then 0 at 100, horizon 120 — at 150 the floor is 30,
+    and 0 must be gone though 90 arrived first. A row already past the
+    horizon when it arrives is never held, and that is logged once.
+    Falsified by holding points in arrival order rather than the heap: 0
+    stayed behind 90 at 150. Falsified by keeping a row that arrives
+    already expired: 20 and 25 stayed."""
+    w = Window(keep=lambda _s: True, horizon=120.0, max_points=10, started=T0)
+    w.offer(us(T0 + 90), row(90), T0 + 100)
+    w.offer(us(T0 + 0), row(0), T0 + 100)
+    w.offer(us(T0 + 60), row(60), T0 + 100)
+    assert [p.value for p in w.points(lambda _s: True)] == [0, 60, 90]
+
+    w.trim(T0 + 150)
+    assert [p.value for p in w.points(lambda _s: True)] == [60, 90]
+
+    with caplog.at_level(logging.INFO, logger="streamcast_watch.window"):
+        assert w.offer(us(T0 + 20), row(20), T0 + 150)  # matched, then dropped
+        w.offer(us(T0 + 25), row(25), T0 + 150)
+
+    assert [p.value for p in w.points(lambda _s: True)] == [60, 90]
+    expired = [r for r in caplog.records if "as they arrive" in r.getMessage()]
+    assert len(expired) == 1
+
+    # Interleaved old and new, at every step: nothing past the horizon stays.
+    for n in range(200):
+        now = T0 + 200 + n
+        at = now - (n * 37) % 300  # some fresh, some past the horizon
+        w.offer(us(at), row(n), now)
+        assert len(w) <= 10
+        assert all(p.at >= now - 120 for p in w.points(lambda _s: True)), n

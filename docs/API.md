@@ -2700,15 +2700,19 @@ streamcast_watch.Settings(replay_rows=5_000, cache_max_points=20_000,
 
 - **`Follower.run()`** seeds a bounded replay at `max(EARLIEST, end_offset -
   replay_rows)` from a live-only subscribe's greeting, subscribes with
-  `where={"name": [...]}` and `control={"replay_end"}`, and follows live. After a
-  drop it resumes at the next offset, and never below the replay's `ReplayEnd`
-  mark. A refused resume (`ahead`, `too_old`, `evicted`) seeds again. It never
-  returns or raises on a broker's refusal or a network error, and never uses
-  `catch_up`.
+  `where={"name": [...]}` and `control={"replay_end"}`, and follows live. The seed
+  is its resume point from the moment it is chosen; the point then moves only to
+  the row after one delivered, or up to a `ReplayEnd` mark's `end_offset`. After a
+  drop at any moment it resumes there and never probes again, so it skips and
+  repeats no row. A refused resume (`ahead`, `too_old`, `evicted`) seeds again. It
+  never returns or raises on a broker's refusal or a network error, never logs an
+  exception's text, a close reason or a frame, and never uses `catch_up`.
 - **`Window`** keeps a `Point` (`streamcast_ts`, `time_unix_nano`, series, value)
   of each matching row, for the longest look-back of its rules and at most
-  `cache_max_points`. A row without `streamcast_ts` is dropped. Nothing is
-  written to disk.
+  `cache_max_points`, both by `streamcast_ts` whatever order rows arrive in. A row
+  without `streamcast_ts`, or already past the horizon, is dropped. `live` and
+  `lost_through` say whether the follower is past its replay and the latest
+  observation time a missing row can have. Nothing is written to disk.
 - **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
   service, attribute equalities), `says`, `keep_firing_for`, `horizon`, and
   `holds(window, now) -> Finding`. A subclass registered with `@register("kind")`
@@ -2716,7 +2720,10 @@ streamcast_watch.Settings(replay_rows=5_000, cache_max_points=20_000,
   `streamcast_ts` within `after`, measured from the window's start until one
   arrives. **`Threshold`** holds when `points` of the last `of` `period`
   intervals breach `below` or `above` after `min`, `max` or per-series `increase`.
-  An interval with no row does not breach.
+  An interval with no row does not breach, and neither does one whose verdict a
+  row the window lost could have made true (`min` `above`, `max` `below`,
+  `increase`): eviction delays a `Threshold`, never fires one. A `match` name is
+  any OpenTelemetry instrument name (`streamcast_watch.otel.METRIC_NAME`).
 - **`Alerter.tick(now)`** evaluates every rule and moves each between OK and
   FIRING: one ALARM, then one OK after `keep_firing_for` of not holding. It
   delivers pending notices in order and beats liveness at most every `beat_every`,

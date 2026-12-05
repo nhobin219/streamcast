@@ -13,29 +13,47 @@ replay and to live rows alike). Never `catch_up`: that reads the published
 tables, which needs object-storage credentials, and a cache needs only what
 the broker still serves.
 
-**The end of the replay is the broker's mark, not a guess.** It subscribes
-with `control={"replay_end"}`, and the broker sends `ReplayEnd(N)` once,
-between the last replayed row and the first live one, `N` being the frontier
-it attached at. From then on no row below `N` is unseen, so a resume after a
-drop starts at `max(last offset + 1, N)` even when the filter matched nothing
-in the replay. Without the mark, a filtered replay that matched nothing would
-leave no offset to resume from but the seed's, and every reconnect would scan
-the same offsets again. A broker that does not send the mark (older than the
-control frames) is followed the same way, and reads as replaying until a row
-arrives.
+**The resume point comes only from what was delivered.** `resume_at` is set
+to the seed the moment the seed is chosen, before any subscribe at it, and
+from then on moves only when a row has been handed to the window (to the row
+after it) or when the broker's replay-end mark arrives (to the mark's
+`end_offset`, never lower than it already was). A drop at any moment —
+before the greeting, between the greeting and the first row, in the middle
+of the replay, or live — reconnects at `resume_at`, so the window sees each
+row once and skips none. Probing the frontier again after a drop would seed
+above rows the first seed would have delivered, which is the one thing a
+resume must not do; a new seed is taken only after an explicit refusal.
 
-The mark does not gate the rules. Evaluating a window halfway through its
-replay is safe — a partial window can only delay a `Threshold`, never fire
-one, and `Stale` ages from the window's start — and waiting for the mark
-would let a connection stalled mid-replay hold every rule silent.
+**The end of the replay is the broker's mark, not a guess.** It subscribes
+with `control={"replay_end"}`, and a broker that lists the kind sends
+`ReplayEnd(N)` once, between the last replayed row and the first live one,
+`N` being the frontier it attached at. Rows arrive in order on one
+connection, so by the time the mark is read every replayed row before it has
+been delivered, and no row below `N` is unseen: the resume point moves to
+`N` even when the filter matched nothing in the replay. A broker that does
+not send the mark (older than the control frames) is followed the same way;
+its replay is known to be over only when a row at or above the greeting's
+`end_offset` arrives, and the resume point moves with rows alone.
+
+**The window is told what delivery covers** (`Window.replaying`,
+`caught_up`, `interrupted`), so a rule that a partial window could make
+true is withheld until the replay is over (`rules.Threshold`). `Stale`
+does not wait for it: a connection stalled mid-replay must not hold every
+rule silent, and a stale age only grows while nothing arrives.
 
 **After a drop, resume; after a refusal, re-seed.** A dropped connection
 (`TooSlow`, a broker restart, the network) reconnects with backoff, 1 s
-doubling to 30 s, and resumes at the next offset, so the window sees each row
-once. A refused resume — `ahead` (the stream was recreated, its offsets
-restarted), `too_old` or `evicted` — starts the bounded replay again. Nothing
-here ever gives up: a follower that cannot connect delivers nothing, and every
-`Stale` rule on its stream ages until it fires, which is the alert for it.
+doubling to 30 s, and resumes at `resume_at`. A refused resume — `ahead`
+(the stream was recreated, its offsets restarted), `too_old` or `evicted` —
+starts the bounded replay again. Nothing here ever gives up: a follower that
+cannot connect delivers nothing, and every `Stale` rule on its stream ages
+until it fires, which is the alert for it.
+
+**No log line or notice holds a row or a frame.** A failure is described by
+its kind — the exception's type, a close code, an `errno`, a refusal's
+`why` and offsets — and never by the exception's text, a close reason or a
+frame: a client's `ProtocolError` quotes the frame it could not read, and a
+close reason is whatever the peer sent.
 """
 
 from __future__ import annotations
@@ -46,9 +64,10 @@ import time
 from typing import TYPE_CHECKING, Any
 
 import streamcast_client
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
 from streamcast_watch.rules import stamp
+from streamcast_watch.window import NotAMetricRow
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -90,17 +109,24 @@ class Follower:
         """When the last row arrived, by this process's clock."""
 
         self.connected = False
-        self.live = False
-        """True once this connection's replay is over (the broker's mark)."""
 
         self.since = window.started
         """When `connected` last changed."""
 
         self._why: str | None = None
-        """The last failure, logged once per outage."""
+        """The last failure, logged once per outage. Built from a failure's
+        kind only; see the module's docstring."""
 
-        self._seeding = True
-        """Whether the current attempt started from a seed, not a resume."""
+        self._unaccepted = False
+        """Whether `resume_at` is a seed no subscribe has accepted yet, so a
+        refusal of it is answered from its fields rather than by a new seed."""
+
+        self._warned_unreadable = False
+
+    @property
+    def live(self) -> bool:
+        """True once this connection's replay is over (`Window.live`)."""
+        return self.window.live
 
     # -- the loop --------------------------------------------------------------
 
@@ -117,10 +143,10 @@ class Follower:
             except streamcast_client.NotReplayable as exc:
                 self._refused(exc)
 
-            except streamcast_client.TooSlow as exc:
+            except streamcast_client.TooSlow:
                 # Dropped for falling behind: what arrived is a prefix, and
                 # the resume point is the row after it.
-                self._failed(f"dropped as too slow ({exc})")
+                self._failed("dropped as too slow")
 
             except (
                 streamcast_client.StreamcastError,
@@ -128,7 +154,7 @@ class Follower:
                 OSError,
                 TimeoutError,
             ) as exc:
-                self._failed(f"{type(exc).__name__}: {exc}")
+                self._failed(_kind(exc))
 
             if self.connected:
                 delay = self._backoff[0]  # it worked for a while: start over
@@ -148,31 +174,57 @@ class Follower:
         return max(streamcast_client.EARLIEST, end - self._replay_rows)
 
     async def _follow(self) -> None:
-        self._seeding = self.resume_at is None
-        start = await self._seed() if self._seeding else self.resume_at
+        if self.resume_at is None:
+            # Saved before the subscribe, so a drop from here on resumes at
+            # this seed rather than probing for a higher one.
+            self.resume_at = await self._seed()
+            self._unaccepted = self.resume_at is not None
+
+        start = self.resume_at
+        seeded = self._unaccepted and start is not None
         async with self._connect(
             self.uri,
             offset=start,
             where=self._where,
             control={"replay_end"},
         ) as sub:
+            self._unaccepted = False
             self._connected(start, sub.info)
+            self.window.replaying(
+                seeded=seeded
+                and start is not None
+                and start > streamcast_client.EARLIEST
+            )
+            marks = "replay_end" in sub.control_kinds
+            end = sub.info.end_offset
+            if not marks and (start is None or end is None or start >= end):
+                self._caught_up(end)  # nothing below the frontier to replay
+
             async for item in sub:
                 if isinstance(item, streamcast_client.ReplayEnd):
-                    self.live = True
-                    if item.end_offset is not None:
-                        self.resume_at = max(self.resume_at or 0, item.end_offset)
+                    # Every replayed row before it has been delivered.
+                    if item.end_offset is not None and self.resume_at is not None:
+                        self.resume_at = max(self.resume_at, item.end_offset)
 
-                    log.info(
-                        "%s: replay over at %s; following live",
-                        self.uri,
-                        item.end_offset,
-                    )
+                    self._caught_up(item.end_offset)
                     continue
 
                 offset, ts, row = item
                 now = self._clock()
-                self.window.offer(ts, row, now)
+                if (
+                    not marks
+                    and not self.window.live
+                    and offset is not None
+                    and end is not None
+                    and offset >= end
+                ):
+                    self._caught_up(end)  # a live row: the replay is behind it
+
+                try:
+                    self.window.offer(ts, row, now)
+                except NotAMetricRow:
+                    self._unreadable(offset)
+
                 self.last_row_at = now
                 if offset is not None:
                     self.last_offset = offset
@@ -182,7 +234,6 @@ class Follower:
 
     def _connected(self, start: int | None, info: streamcast_client.Greeting) -> None:
         self.connected = True
-        self.live = False
         self.since = self._clock()
         if self._why is not None:
             log.warning("%s: following again", self.uri)
@@ -195,12 +246,28 @@ class Follower:
             info.end_offset,
         )
 
+    def _caught_up(self, end: int | None) -> None:
+        self.window.caught_up(self._clock())
+        log.info("%s: replay over at %s; following live", self.uri, end)
+
+    def _unreadable(self, offset: int | None) -> None:
+        """A row that is not a metric data point: dropped, and counted as
+        delivered, so the resume does not ask for it again."""
+        if not self._warned_unreadable:
+            log.warning(
+                "%s: dropping the row at offset %s, which is not a metric data "
+                "point; logged once",
+                self.uri,
+                offset,
+            )
+            self._warned_unreadable = True
+
     def _disconnected(self) -> None:
         if self.connected:
             self.since = self._clock()
 
         self.connected = False
-        self.live = False
+        self.window.interrupted()
 
     def _failed(self, why: str) -> None:
         if self._why is None:
@@ -218,25 +285,30 @@ class Follower:
         twice: `evicted` names the earliest offset served, and `too_old`
         names the broker's `max_replay`, which bounds every seed after.
         """
+        seed = self._unaccepted
         self.resume_at = None
+        self._unaccepted = False
         if exc.why == "not_durable":
             self._failed("the stream keeps no log; following it live")
             return
 
         earliest = exc.fields.get("earliest")
         bound = exc.fields.get("max_replay")
-        if self._seeding and exc.why == "evicted" and isinstance(earliest, int):
+        if seed and exc.why == "evicted" and isinstance(earliest, int):
             self.resume_at = earliest
-        elif self._seeding and exc.why == "too_old" and isinstance(bound, int):
+            self._unaccepted = True
+        elif seed and exc.why == "too_old" and isinstance(bound, int):
             self._replay_rows = min(self._replay_rows, bound)
 
-        self._failed(f"replay refused ({exc.why}); replaying a bounded window again")
+        # `why` is one of the refusal vocabulary's words, not peer text.
+        why = exc.why if exc.why in _REPLAY_REFUSALS else "unrecognised"
+        self._failed(f"replay refused ({why}); replaying a bounded window again")
 
     def describe(self, now: float) -> str:
         """The follower's own view, for a notice: connected or not since when,
         the last row's time and offset."""
         state = (
-            ("live" if self.live else "replaying")
+            ("live" if self.window.live else "replaying")
             if self.connected
             else "NOT connected"
         )
@@ -250,3 +322,30 @@ class Follower:
             f"({int(now - self.since)}s); {last}"
             + ("" if self._why is None else f"; last failure: {self._why}")
         )
+
+
+_REPLAY_REFUSALS = frozenset({"ahead", "too_old", "evicted", "not_durable"})
+
+
+def _kind(exc: BaseException) -> str:
+    """A failure as its kind, for a log line and a notice.
+
+    Never `str(exc)`: a `ProtocolError` quotes the frame it could not read,
+    which is a row, and a close reason or an HTTP body is whatever the peer
+    sent. A close code, an HTTP status and an `errno` are numbers this end
+    reads off the failure, so they are what is said.
+    """
+    name = type(exc).__name__
+    if isinstance(exc, ConnectionClosed):
+        code = exc.rcvd.code if exc.rcvd is not None else None
+        return f"{name}: " + (
+            "no close frame" if code is None else f"close code {code}"
+        )
+
+    if isinstance(exc, InvalidStatus):
+        return f"{name}: HTTP {exc.response.status_code}"
+
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return f"{name}: errno {exc.errno}"
+
+    return name

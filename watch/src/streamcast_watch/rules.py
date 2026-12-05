@@ -226,7 +226,34 @@ class Threshold(Rule):
       is a new series by its `k8s.pod.uid`, so neither reads as a rise.
 
     It breaches when that number is `below` or `above` (strictly) `value`.
-    An interval with no matching row does not breach.
+
+    **It reads its own horizon only**, `period * (of + 1)` by `time_unix_nano`:
+    the `of` intervals and one period before them, for `increase`'s value
+    before the oldest. "The last value before it" is the last within that
+    horizon, so a longer rule on the same stream, which makes the window keep
+    more, cannot change this rule's verdict.
+
+    **How missing intervals are counted.** The last `of` intervals are fixed
+    by the clock, so an interval that cannot breach still counts as one of
+    `of`; it only does not count towards `points`. An interval cannot breach
+    when it has no matching row (absence is `Stale`'s job), and when the
+    window may be missing rows that could make its verdict false. A missing
+    interval therefore delays a firing and never causes one:
+
+    * `min` `below` and `max` `above` are read on whatever rows the window
+      holds. Fewer rows can only raise a minimum or lower a maximum, so a
+      breach on part of an interval is a breach on all of it.
+    * Every other reduction — `min` `above`, `max` `below`, and `increase`
+      either way — can flip when a row is missing: a lower value in the
+      interval, or the value before it that a fall is measured from. So
+      the interval is counted as missing unless the window is `live` (past
+      its replay, connected) and nothing it lost (`Window.lost_through`)
+      falls inside the interval. For `increase`, each series' value before
+      the interval must also be later than anything lost, or the series
+      must have no earlier value with nothing lost in the horizon at all;
+      otherwise the interval is missing.
+
+    The finding names how many intervals were withheld this way.
     """
 
     OPTIONS = frozenset({"reduce", "below", "above", "period", "points", "of"})
@@ -296,9 +323,24 @@ class Threshold(Rule):
     def _breaches(self, reduced: float) -> bool:
         return reduced < self.value if self.op == "below" else reduced > self.value
 
+    def _subset_safe(self) -> bool:
+        """Whether a breach on part of an interval is a breach on all of it."""
+        return (self.reduce, self.op) in {("min", "below"), ("max", "above")}
+
     def holds(self, window: Window, now: float) -> Finding:
-        points = [p for p in window.points(self.match) if p.value is not None]
+        floor = now - self.horizon
+        points = [
+            p
+            for p in window.points(self.match)
+            if p.value is not None and p.observed > floor
+        ]
+        lost = window.lost_through
+        if lost is not None and lost <= floor:
+            lost = None
+
+        safe = self._subset_safe()
         breached: list[str] = []
+        withheld = 0
         for k in range(self.of):
             end = now - k * self.period
             start = end - self.period
@@ -312,12 +354,21 @@ class Threshold(Rule):
             if not inside:
                 continue
 
-            reduced, why = self._reduce(
-                inside, [p for p in points if p.observed <= start]
+            if not safe and (not window.live or (lost is not None and lost > start)):
+                withheld += 1
+                continue
+
+            reduced = self._reduce(
+                inside, [p for p in points if p.observed <= start], lost
             )
-            if self._breaches(reduced):
+            if reduced is None:
+                withheld += 1
+                continue
+
+            value, why = reduced
+            if self._breaches(value):
                 breached.append(
-                    f"{stamp(start)} to {stamp(end)}: {self.reduce} {reduced:g} {why}"
+                    f"{stamp(start)} to {stamp(end)}: {self.reduce} {value:g} {why}"
                 )
 
         verdict = (
@@ -325,11 +376,19 @@ class Threshold(Rule):
             f"breached ({self.reduce} {self.op} {self.value:g}; "
             f"{self.points} needed)"
         )
+        if withheld:
+            verdict += (
+                f"; {withheld} withheld, as the window may be missing rows "
+                f"that decide them"
+            )
+
         return Finding(len(breached) >= self.points, (verdict, *reversed(breached)))
 
     def _reduce(
-        self, inside: Sequence[Point], before: Sequence[Point]
-    ) -> tuple[float, str]:
+        self, inside: Sequence[Point], before: Sequence[Point], lost: float | None
+    ) -> tuple[float, str] | None:
+        """The interval's number and what decided it, or None when a series'
+        value before the interval may be one the window lost."""
         if self.reduce == "min":
             low = min(inside, key=lambda p: p.value or 0.0)
             return low.value or 0.0, f"({low.series.label()})"
@@ -338,9 +397,9 @@ class Threshold(Rule):
             high = max(inside, key=lambda p: p.value or 0.0)
             return high.value or 0.0, f"({high.series.label()})"
 
-        previous: dict[Series, float] = {}
+        previous: dict[Series, Point] = {}
         for p in sorted(before, key=lambda p: p.observed):
-            previous[p.series] = p.value or 0.0
+            previous[p.series] = p
 
         by_series: dict[Series, list[Point]] = defaultdict(list)
         for p in sorted(inside, key=lambda p: p.observed):
@@ -350,8 +409,13 @@ class Threshold(Rule):
         rose: list[str] = []
         for series, seen in by_series.items():
             values = [p.value or 0.0 for p in seen]
-            if series in previous:
-                rise = values[-1] - previous[series]
+            last = previous.get(series)
+            if lost is not None and (last is None or last.observed <= lost):
+                # The value a fall would be measured from may be the lost one.
+                return None
+
+            if last is not None:
+                rise = values[-1] - (last.value or 0.0)
             else:
                 rise = max(values) - min(values)
 

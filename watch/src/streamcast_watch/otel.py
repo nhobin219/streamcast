@@ -30,8 +30,9 @@ run an SDK.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Final
 
 # -- the schema pieces --------------------------------------------------------------
 
@@ -147,6 +148,13 @@ METRICS_SCHEMA: dict[str, Any] = {
     },
     "required": ["time_unix_nano", "name", "type"],
 }
+
+METRIC_NAME: Final = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{0,254}")
+"""OpenTelemetry's instrument name syntax, which every metric `name` here
+follows: an ASCII letter, then up to 254 letters, digits, `_`, `.`, `-` or
+`/` (the OTel metrics API specification, "Instrument name syntax"). Matched
+whole (`fullmatch`). A rule may name any metric that fits it: a service that
+publishes its own metrics is alertable with rule entries alone."""
 
 # -- reading a row ------------------------------------------------------------------
 

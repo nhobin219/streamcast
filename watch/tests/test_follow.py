@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import time
 from typing import TYPE_CHECKING
 
+import pytest
+from streamcast_client._protocol import control_frame, encode, refusal
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.config import Settings
@@ -20,7 +24,14 @@ from streamcast_watch.follow import Follower
 from streamcast_watch.notify import Notice
 from streamcast_watch.rules import Match, Stale
 from streamcast_watch.window import Window
-from watch_support import free_port, heartbeat, open_stream, until
+from watch_support import (
+    Script,
+    ScriptedBroker,
+    free_port,
+    heartbeat,
+    open_stream,
+    until,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -185,3 +196,189 @@ async def test_ahead_reseeds(broker, tmp_path):
     assert values(w)[-3:] == [101, 102, 103]
     assert f.last_offset == 3
     assert f.resume_at == 4
+
+
+# -- the resume point, against the real client and a broker faked at the wire ----
+
+
+async def no_wait(_delay: float) -> None:
+    await asyncio.sleep(0)
+
+
+def excluded(n: int) -> dict[str, object]:
+    """A row the follower's filter leaves on the broker."""
+    return {**heartbeat(n), "name": names.SERVING}
+
+
+MOMENTS = ("before_greeting", "before_first_row", "mid_replay", "end_of_replay")
+
+
+@pytest.mark.parametrize("mark", [True, False], ids=["mark", "no-mark"])
+@pytest.mark.parametrize("moment", MOMENTS)
+async def test_a_drop_at_any_moment_skips_and_repeats_nothing(moment, mark):
+    """One drop, at each moment a subscription can end, from a broker that
+    sends the replay-end mark and from one older than it. While the follower
+    is away a heartbeat (42) and five rows its filter excludes are
+    published, so the frontier moves past the seed by more than
+    `replay_rows`: a follower that probes again and seeds at the new
+    frontier skips 1, 3, 4 and 42. It must deliver every heartbeat once.
+
+    Falsified three ways. Not saving the seed as the resume point (the
+    review's defect): before_greeting and before_first_row, with and
+    without the mark, delivered [99]. Not moving the resume point on a
+    delivered row: all eight failed, mid_replay repeating row 1. Never
+    marking a broker without the mark live: the four no-mark cases
+    failed."""
+    broker = ScriptedBroker(mark=mark)
+    for row in (heartbeat(1), excluded(2), heartbeat(3), heartbeat(4), excluded(5)):
+        broker.publish(row)
+
+    broker.drops = [moment]
+    broker.while_down = [heartbeat(42), *(excluded(n) for n in range(5))]
+    broker.live = [heartbeat(99)]
+
+    w = window()
+    settings = Settings(replay_rows=5, backoff_min=0.01, backoff_max=0.05)
+    async with broker.serving():
+        f = follower(broker.uri, w, settings, sleep=no_wait)
+        async with following(f):
+            # The live row (99, offset 12) delivered, whatever came before it.
+            await until(lambda: broker.idle.is_set() and f.last_offset == 12)
+            assert f.live
+
+    assert values(w) == [1, 3, 4, 42, 99]
+    assert (broker.marks > 0) == mark
+    assert broker.probes == 1, "a drop must resume, never seed again"
+    resumed = {
+        "before_greeting": 1,
+        "before_first_row": 1,
+        "mid_replay": 2,
+        "end_of_replay": 6 if mark else 5,
+    }[moment]
+    assert broker.asked == [1, resumed]
+    assert f.resume_at == 13
+
+
+SENTINEL = "ROW_CONTENT_SENTINEL"
+
+
+def leaks(found: object, seen: set[int] | None = None) -> bool:
+    """Whether `found` holds the sentinel anywhere: its text, an exception's
+    args, cause, context and notes, and every container and attribute
+    reached from them."""
+    seen = set() if seen is None else seen
+    if id(found) in seen:
+        return False
+
+    seen.add(id(found))
+    if isinstance(found, bytes | bytearray):
+        return SENTINEL.encode() in found
+
+    if isinstance(found, str):
+        return SENTINEL in found
+
+    if isinstance(found, BaseException):
+        return (
+            SENTINEL in str(found)
+            or SENTINEL in repr(found)
+            or leaks(found.args, seen)
+            or leaks(found.__cause__, seen)
+            or leaks(found.__context__, seen)
+            or leaks(getattr(found, "__notes__", None), seen)
+            or leaks(getattr(found, "__dict__", None), seen)
+        )
+
+    if isinstance(found, dict):
+        return any(leaks(k, seen) or leaks(v, seen) for k, v in found.items())
+
+    if isinstance(found, list | tuple | set | frozenset):
+        return any(leaks(item, seen) for item in found)
+
+    return False
+
+
+async def test_no_log_line_error_or_notice_holds_a_frame(caplog):
+    """A peer that sends a frame the client cannot read, a control frame it
+    must refuse, a row that is no metric row, a close reason and a refusal,
+    each carrying a sentinel. The follower survives each, says which kind of
+    failure it was, and no log record (message, args, exception and its
+    chain), none of its own state and no notice holds the sentinel.
+    Falsified by appending the exception's text to its kind: the truncated
+    frame's sentinel reached the log line."""
+    broker = ScriptedBroker(mark=True)
+    broker.publish(heartbeat(1))
+    broker.live = [heartbeat(2)]
+    stamp = time.time_ns() // 1000
+    broker.scripts = [
+        Script(
+            greet=False,
+            code=4416,
+            reason=refusal("not_replayable", why=SENTINEL, offset=1),
+        ),
+        Script(frames=(f'[1, {stamp}, {{"description":"{SENTINEL}"}}',)),
+        Script(frames=(control_frame("replay_end", end_offset=SENTINEL),)),
+        Script(
+            frames=(
+                encode(
+                    1,
+                    stamp,
+                    {**heartbeat(1), "time_unix_nano": SENTINEL},
+                    None,
+                ),
+            )
+        ),
+        Script(code=1011, reason=SENTINEL),
+    ]
+
+    w = window()
+    views: list[str] = []
+    bodies: list[str] = []
+
+    class Recording:
+        async def send(self, notice: Notice) -> None:
+            bodies.append(notice.body)
+
+    class Silent:
+        async def beat(self, now: float) -> None:
+            pass
+
+    always = Stale(
+        name="Silent", stream="metrics", match=Match(name="nothing.here"), after=1.0
+    )
+
+    async def after_each_failure(_delay: float) -> None:
+        # The interleaving point: a failure handled, before the reconnect.
+        now = time.time() + 3600
+        views.append(f.describe(now))
+        alerter = Alerter(
+            [always], {"metrics": w}, {"metrics": f}, Recording(), Silent(), FAST
+        )
+        await alerter.tick(now)
+        await asyncio.sleep(0)
+
+    # INFO for every logger, as `streamcast-watch alert` configures logging.
+    with caplog.at_level(logging.INFO):
+        async with broker.serving():
+            f = follower(broker.uri, w, sleep=after_each_failure)
+            async with following(f):
+                await until(lambda: broker.idle.is_set() and len(w) == 1)
+
+    # Not vacuous: each misbehaviour happened and was named by its kind.
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "replay refused (unrecognised)" in text
+    assert "ProtocolError" in text
+    assert "not a metric data point" in text
+    assert "close code 1011" in text
+    assert len(bodies) == len(views) >= 4
+    # The unreadable row counts as delivered and is not asked for again.
+    assert broker.asked[-1] == 2
+    assert values(w) == [2]
+
+    for record in caplog.records:
+        assert not leaks(record.getMessage()), record.getMessage()
+        assert not leaks(record.args), record.getMessage()
+        assert not leaks(record.exc_info), record.getMessage()
+
+    assert not any(leaks(view) for view in views), views
+    assert not any(leaks(body) for body in bodies), bodies
+    assert not leaks(vars(f)), vars(f)

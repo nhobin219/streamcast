@@ -25,6 +25,12 @@ dependencies = [
     "pyyaml>=6.0.1",
 ]
 
+[project.optional-dependencies]
+# The AWS notifier and liveness seams (`streamcast_watch.aws`, the only module
+# that imports boto3, which lands with them). 1.34.41 is the first boto3 whose
+# default credential chain reads EKS Pod Identity.
+aws = ["boto3>=1.34.41"]
+
 [project.scripts]
 streamcast-watch = "streamcast_watch.cli:main"
 

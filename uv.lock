@@ -2189,11 +2189,18 @@ dependencies = [
     { name = "streamcast-client" },
 ]
 
+[package.optional-dependencies]
+aws = [
+    { name = "boto3" },
+]
+
 [package.metadata]
 requires-dist = [
+    { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.34.41" },
     { name = "pyyaml", specifier = ">=6.0.1" },
     { name = "streamcast-client", editable = "client" },
 ]
+provides-extras = ["aws"]
 
 [[package]]
 name = "strictyaml"

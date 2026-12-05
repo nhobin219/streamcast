@@ -10,8 +10,10 @@ from streamcast_watch.config import (
     Settings,
     build_rules,
     build_windows,
+    metric_names,
 )
 from streamcast_watch.rules import Stale, Threshold
+from streamcast_watch.window import Point, Series
 
 D3 = """
 rules:
@@ -84,7 +86,7 @@ def test_refuses_unknown_kind(tmp_path):
     [
         ("after: 3m", "after: 0m", "after"),
         ("period: 1m", "period: 1 minute", "period"),
-        ("name: watch.heartbeat", "name: watch.heartbeats", "match"),
+        ("name: watch.heartbeat", "name: 9watch.heartbeat", "match"),
         ("reduce: min", "reduce: avg", "reduce"),
         ("points: 3, of: 5", "point: 3, of: 5", "point"),
         ("below: 1", "below: 1, above: 2", "below"),
@@ -94,3 +96,82 @@ def test_refuses_each_field_by_name(tmp_path, before, after, field):
     assert before in D3
     with pytest.raises(RulesError, match=f"field '{field}'"):
         load(tmp_path, D3.replace(before, after, 1))
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "''",
+        "'9lives'",
+        "'_private'",
+        "'queue depth'",
+        "'queue:depth'",
+        "'d\u00e9bit'",
+        "'" + "a" * 256 + "'",
+        "42",
+        "[watch.heartbeat]",
+        "null",
+    ],
+    ids=[
+        "empty",
+        "digit-first",
+        "underscore-first",
+        "space",
+        "colon",
+        "non-ascii",
+        "256-chars",
+        "number",
+        "list",
+        "null",
+    ],
+)
+def test_refuses_a_malformed_metric_name(tmp_path, metric):
+    """A metric name is checked by OTel's instrument name syntax: a letter,
+    then letters, digits, `_`, `.`, `-` or `/`, at most 255 in all."""
+    text = D3.replace("name: watch.heartbeat,", f"name: {metric},", 1)
+    assert text != D3
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, text)
+
+    assert "rule 'SortieWatchSilent': field 'match'" in str(refused.value)
+
+
+CUSTOM = """
+rules:
+  - {name: QueueBacklog, kind: threshold, stream: billing-metrics,
+     match: {name: billing.queue.depth, service: billing,
+             attributes: {queue: invoices}},
+     reduce: max, above: 100, period: 1m, points: 2, of: 3}
+  - {name: BillingSilent, kind: stale, stream: billing-metrics, after: 2m,
+     match: {name: Billing/heartbeat-v2}}
+"""
+
+
+def test_a_service_s_own_metrics_need_only_rule_entries(tmp_path):
+    """A service publishing metrics the watch has never heard of is alertable
+    from the rules file alone: the names load at their grammar's longest, the
+    follower is filtered to them, and the rule fires on their rows.
+    Falsified by restoring the allow-list against `names`: the file was
+    refused at `match`."""
+    rules = build_rules(load(tmp_path, CUSTOM))
+    longest = load(tmp_path, CUSTOM.replace("Billing/heartbeat-v2", "b" * 255))
+    assert longest.rules[1].match.name == "b" * 255
+    backlog, silent = rules
+    assert backlog.match.name == "billing.queue.depth"
+    assert silent.match.name == "Billing/heartbeat-v2"
+    assert metric_names(rules, "billing-metrics") == [
+        "Billing/heartbeat-v2",
+        "billing.queue.depth",
+    ]
+
+    window = build_windows(rules, Settings(), started=0.0)["billing-metrics"]
+    queue = Series("billing.queue.depth", "billing", (("queue", "invoices"),))
+    now = 1_000.0
+    for observed, depth in ((now - 100, 150.0), (now - 30, 180.0)):
+        window.add(
+            Point(at=observed, observed=observed, series=queue, value=depth), now
+        )
+
+    found = backlog.holds(window, now)
+    assert found.holds, found.detail
+    assert "2 of the last 3" in found.detail[0]

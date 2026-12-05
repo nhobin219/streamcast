@@ -1,10 +1,12 @@
-"""The metric names the watch writes, and the attributes it keys them by.
+"""The metric names this package publishes, and the attributes it keys them by.
 
-One home for each: the publisher writes these, a rules file names them, and
-`config` refuses a rule whose metric is not here, so a typo in a rules file
-fails at start rather than leaving a rule that can never see a row. The
-`k8s.*` names are OpenTelemetry's Kubernetes semantic conventions, which are
-"Development" stability; if they move, they move here.
+One home for each: the publisher and the alerter write these, and a rules
+file or a deployment's own checks can name them from here. **This is not an
+allow-list for rules**: a rule may match any metric that fits OpenTelemetry's
+instrument name syntax (`otel.METRIC_NAME`), so a service that publishes its
+own metrics needs rule entries only. The `k8s.*` names are OpenTelemetry's
+Kubernetes semantic conventions, which are "Development" stability; if they
+move, they move here.
 """
 
 from __future__ import annotations
@@ -26,11 +28,6 @@ HEARTBEAT: Final = "watch.heartbeat"
 
 ANNOUNCED: Final = "watch.alert.announced"
 """Gauge 0/1: the alerter's last delivered notice for a rule."""
-
-WRITTEN: Final = frozenset(
-    {SERVING, ENDPOINT_COUNT, RESTART_COUNT, HEARTBEAT, ANNOUNCED}
-)
-"""Every metric name the watch writes: what a rule may match on."""
 
 # -- attributes ---------------------------------------------------------------------
 

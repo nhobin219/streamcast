@@ -14,17 +14,27 @@ import asyncio
 import contextlib
 import socket
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import uvicorn
+from streamcast_client._protocol import (
+    CONTROL,
+    control_frame,
+    encode,
+    greeting,
+    parse_subscribe,
+)
 from streamcast_watch import names
 from streamcast_watch.otel import METRICS_SCHEMA
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.typing import Subprotocol
 
 import streamcast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
 
 STREAM = "metrics"
 
@@ -112,3 +122,166 @@ async def until(check: Callable[[], bool], timeout: float = 10.0) -> None:
     async with asyncio.timeout(timeout):
         while not check():
             await asyncio.sleep(0.01)
+
+
+Drop = Literal["before_greeting", "before_first_row", "mid_replay", "end_of_replay"]
+"""Where a scripted broker ends a subscription: before it greets, after the
+greeting and before any row, after the replay's first row, or after its
+last row (and its mark, when it sends one)."""
+
+
+@dataclass(frozen=True)
+class Script:
+    """One subscribe's whole conversation, for a peer that misbehaves."""
+
+    frames: tuple[bytes | str, ...] = ()
+    code: int = 1011
+    reason: str = ""
+    greet: bool = True
+
+
+class ScriptedBroker:
+    """A broker faked at the transport, for the real client to talk to.
+
+    A WebSocket peer on loopback that speaks the wire with the client's own
+    encoders (`greeting`, `encode`, `control_frame`): it keeps its rows in a
+    list, numbers them from 1, applies `where=` by metric name, greets with
+    its frontier, replays, and sends `replay_end` when `mark` is set and the
+    client selected the control subprotocol. A `live-only` subscribe (no
+    offset) is a frontier probe.
+
+    Each subscribe at an offset takes the next of `drops` and ends there,
+    closing with 1011. When it closes the first time, `while_down` rows are
+    appended, as rows a publisher sends while the follower is away. A
+    subscribe with no drop left replays, sends `live` as live rows, sets
+    `idle`, and holds the connection until the client leaves.
+
+    `scripts` come before all of that, one per subscribe at an offset: a
+    `Script` greets or not, sends its raw frames, and closes with its code
+    and reason.
+    """
+
+    def __init__(self, *, mark: bool) -> None:
+        self.mark = mark
+        self.rows: list[tuple[int, int, dict[str, object]]] = []
+        self.drops: list[Drop] = []
+        self.while_down: list[dict[str, object]] = []
+        self.live: list[dict[str, object]] = []
+        self.scripts: list[Script] = []
+        self.asked: list[int] = []
+        self.probes = 0
+        self.marks = 0
+        self.idle = asyncio.Event()
+        self.uri = ""
+
+    def publish(self, row: dict[str, object]) -> int:
+        offset = len(self.rows) + 1
+        self.rows.append((offset, time.time_ns() // 1000, row))
+        return offset
+
+    @property
+    def frontier(self) -> int:
+        return len(self.rows) + 1
+
+    @contextlib.asynccontextmanager
+    async def serving(self) -> AsyncIterator[ScriptedBroker]:
+        def select(
+            _connection: ServerConnection, offered: Sequence[Subprotocol]
+        ) -> Subprotocol | None:
+            # As the broker does: the token when offered, else nothing, so a
+            # probe without `control=` still opens.
+            return Subprotocol(CONTROL) if self.mark and CONTROL in offered else None
+
+        async with serve(
+            self._peer, "127.0.0.1", 0, select_subprotocol=select
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            self.uri = f"ws://127.0.0.1:{port}/{STREAM}"
+            yield self
+
+    def _greeting(self, connection: ServerConnection, offset: int | None) -> str:
+        frontier = self.frontier
+        return greeting(
+            stream=STREAM,
+            end_offset=frontier,
+            replay=None
+            if offset is None or offset >= frontier
+            else (offset, frontier - 1),
+            durable=True,
+            control=("replay_end",) if connection.subprotocol == CONTROL else None,
+        )
+
+    async def _drop(self, connection: ServerConnection) -> None:
+        for row in self.while_down:
+            self.publish(row)
+
+        self.while_down = []
+        await connection.close(1011)
+
+    async def _peer(self, connection: ServerConnection) -> None:
+        assert connection.request is not None
+        _, offset, where = parse_subscribe(connection.request.path)
+        assert offset is None or isinstance(offset, int)
+        if offset is None:
+            self.probes += 1
+            await connection.send(self._greeting(connection, None))
+            await connection.wait_closed()
+            return
+
+        self.asked.append(offset)
+        if self.scripts:
+            script = self.scripts.pop(0)
+            if script.greet:
+                await connection.send(self._greeting(connection, offset))
+
+            for frame in script.frames:
+                await connection.send(frame, text=True)
+
+            await connection.close(script.code, script.reason)
+            return
+
+        drop = self.drops.pop(0) if self.drops else None
+        if drop == "before_greeting":
+            await self._drop(connection)
+            return
+
+        await connection.send(self._greeting(connection, offset))
+
+        wanted = None if where is None else where.get("name")
+        assert wanted is None or isinstance(wanted, list)
+        frontier = self.frontier
+        replay = [
+            (o, ts, row)
+            for o, ts, row in self.rows
+            if offset <= o < frontier and (wanted is None or row["name"] in wanted)
+        ]
+        for sent, (o, ts, row) in enumerate(replay):
+            if (drop == "before_first_row" and sent == 0) or (
+                drop == "mid_replay" and sent == 1
+            ):
+                await self._drop(connection)
+                return
+
+            await connection.send(encode(o, ts, row, None), text=True)
+
+        if drop in ("before_first_row", "mid_replay"):
+            msg = f"the replay is too short to drop {drop}"
+            raise AssertionError(msg)
+
+        if connection.subprotocol == CONTROL:
+            self.marks += 1
+            await connection.send(
+                control_frame("replay_end", end_offset=frontier), text=True
+            )
+
+        if drop == "end_of_replay":
+            await self._drop(connection)
+            return
+
+        for row in self.live:
+            o = self.publish(row)
+            await connection.send(encode(o, self.rows[-1][1], row, None), text=True)
+
+        self.live = []
+        self.idle.set()
+        await connection.wait_closed()

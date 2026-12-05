@@ -10,12 +10,17 @@
 **Everything a rules file can get wrong is refused at load**, naming the rule
 and the field: an unknown `kind`, a duplicate name, `points` above `of` or
 below 1, a duration that is not above zero, a key no kind reads, and a metric
-name the watch does not write (`names.WRITTEN`). An alerter that starts is one
-whose every rule can see the rows it expects; one that cannot be built exits
-before it follows anything, rather than running with a rule that will never
-fire.
+name that is not one by OpenTelemetry's instrument name syntax
+(`otel.METRIC_NAME`). An alerter that starts is one whose every rule is well
+formed; one that cannot be built exits before it follows anything.
 
-Adding a watched service is rule entries here, and no code.
+**A metric name is checked by its grammar, never against a list.** Any
+service that publishes OTel metric rows to a stream is alertable with rule
+entries here and no code: `names` holds the names this package itself
+publishes, for its publisher and for callers that want the constants, and is
+not an allow-list. A rule naming a metric nobody publishes is a rule whose
+`Stale` fires, or whose `Threshold` never does; which names a deployment
+publishes is the deployment's to check, against its own publishers.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import yaml
 
-from streamcast_watch import names
+from streamcast_watch import otel
 from streamcast_watch.rules import (
     KEEP_FIRING_FOR,
     KINDS,
@@ -221,10 +226,12 @@ def _match(raw: object) -> MatchDefinition:
         raise Invalid("match", f"{sorted(unknown)[0]!r} is not a key match: reads")
 
     metric = raw.get("name")
-    if metric not in names.WRITTEN:
+    if not isinstance(metric, str) or otel.METRIC_NAME.fullmatch(metric) is None:
         raise Invalid(
             "match",
-            f"metric {metric!r} is not one the watch writes ({', '.join(sorted(names.WRITTEN))})",
+            f"metric name {metric!r} is not an OpenTelemetry instrument name: "
+            f"an ASCII letter, then at most 254 letters, digits, '_', '.', '-' "
+            f"or '/'",
         )
 
     service = raw.get("service")

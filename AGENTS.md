@@ -327,7 +327,7 @@ client/src/streamcast_client/
     _tasks.py       bounded task lifetime and worker coordination
 watch/src/streamcast_watch/
     otel.py         the OTel metrics schema's one home; examples/otel imports it
-    names.py        the metric names the watch writes, and their attributes
+    names.py        the metric names the watch publishes; not an allow-list for rules
     window.py       Window — a stream's points in memory, bounded in time and count
     follow.py       Follower — bounded replay, then live, resume after a drop
     rules.py        Rule, Stale, Threshold, Match, Finding, and the kind registry
