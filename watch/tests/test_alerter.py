@@ -228,7 +228,7 @@ async def test_a_notice_prints_only_identifying_attributes(caplog):
 
     notices = [r.getMessage() for r in caplog.records if r.name.endswith("notify")]
     assert len(notices) == 1
-    assert "target{watch.target=sortie-broker}" in notices[0]
-    assert caplog.records
     for record in caplog.records:
         assert sentinel not in f"{record.getMessage()} {record.args} {record.exc_text}"
+
+    assert "target{watch.target=sortie-broker}" in notices[0]
