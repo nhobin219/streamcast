@@ -105,8 +105,7 @@ To alert on rules over a stream, [`watch/`](watch/README.md) holds `streamcast-w
 a subscriber built on the client alone, first published in 0.33.0. Install it with
 `pip install streamcast-watch`, or run the image
 `ghcr.io/nhobin219/streamcast-watch:0.33.0`. The watch image is published publicly at
-`ghcr.io/nhobin219/streamcast-watch`; the controller verified public access on
-2026-12-05 by anonymously pulling version 0.33.0.
+`ghcr.io/nhobin219/streamcast-watch`.
 
 ## API
 
