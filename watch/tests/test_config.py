@@ -62,7 +62,7 @@ def test_refuses_points_above_of(tmp_path):
     assert "field 'points'" in str(refused.value)
     assert "rules.yaml" in str(refused.value)
 
-    with pytest.raises(RulesError, match="field 'points': 0 is below 1"):
+    with pytest.raises(RulesError, match="field 'points': is below 1"):
         load(tmp_path, D3.replace("points: 3, of: 5", "points: 0, of: 5"))
 
 
@@ -88,7 +88,7 @@ def test_refuses_unknown_kind(tmp_path):
         ("period: 1m", "period: 1 minute", "period"),
         ("name: watch.heartbeat", "name: 9watch.heartbeat", "match"),
         ("reduce: min", "reduce: avg", "reduce"),
-        ("points: 3, of: 5", "point: 3, of: 5", "point"),
+        ("points: 3, of: 5", "point: 3, of: 5", "keys"),
         ("below: 1", "below: 1, above: 2", "below"),
     ],
 )
@@ -175,3 +175,71 @@ def test_a_service_s_own_metrics_need_only_rule_entries(tmp_path):
     found = backlog.holds(window, now)
     assert found.holds, found.detail
     assert "2 of the last 3" in found.detail[0]
+
+
+SENTINEL = "REFUSED_VALUE_SENTINEL"
+LONG = SENTINEL + "x" * 10_000
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("kind: stale", f"kind: {LONG}"),
+        ("kind: stale", f"kind: [{LONG}]"),
+        ("stream: sortie-metrics, after", f"stream: [{LONG}], after"),
+        ("after: 3m", f"after: {LONG}"),
+        ("after: 3m", "after: 0m"),
+        ("name: watch.heartbeat", f"name: {LONG}"),
+        ("name: watch.heartbeat", f"name: [{LONG}]"),
+        ("service: streamcast-watch-publisher", f"service: [{LONG}]"),
+        ("service: streamcast-watch-publisher", f"service: s, ? {LONG} : 1"),
+        (
+            "service: streamcast-watch-publisher",
+            f"attributes: {{k: [{LONG}]}}",
+        ),
+        ("service: streamcast-watch-publisher", f"attributes: [{LONG}]"),
+        ("kind: stale", f"? {LONG} : 1, kind: stale"),
+        ("SortieWatchSilent, kind: stale", f"{LONG}, kind: absent"),
+        ("reduce: min", f"reduce: {LONG}"),
+        ("reduce: min", f"reduce: [{LONG}]"),
+        ("below: 1", f"below: {LONG}"),
+        ("points: 3", f"points: {LONG}"),
+        ("period: 1m", f"period: {LONG}"),
+        ("period: 1m", f"period: {"9" * 4000}"),
+        ("points: 3, of: 5", f"points: {"9" * 4000}, of: 5"),
+        ("points: 3, of: 5", "points: 0, of: 5"),
+        ("points: 3, of: 5", "points: 6, of: 5"),
+        ("keep_firing_for: 10m", f"keep_firing_for: {LONG}"),
+        ("says:", f"says: [{LONG}], x:"),
+    ],
+    ids=lambda value: value[:40],
+)
+def test_no_error_repeats_a_refused_value(tmp_path, before, after):
+    """A refused value is the file's own, of any length. An error names the
+    rule and the field and the grammar, never what was refused."""
+    assert before in D3
+    text = D3.replace(before, after, 1)
+    assert text != D3
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, text)
+
+    assert SENTINEL not in str(refused.value)
+    assert len(str(refused.value)) < 1_000
+    assert "field '" in str(refused.value)
+
+
+def test_a_duplicate_long_name_is_not_repeated(tmp_path):
+    text = D3.replace("SortieWatchSilent", LONG).replace("SortieBrokerNotServing", LONG)
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, text)
+
+    assert SENTINEL not in str(refused.value)
+    assert "rule #2: field 'name'" in str(refused.value)
+
+
+def test_a_file_that_is_not_yaml_is_not_quoted(tmp_path):
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, f"rules: [{SENTINEL}: {{\n")
+
+    assert SENTINEL not in str(refused.value)
+    assert "not valid YAML" in str(refused.value)

@@ -54,11 +54,11 @@ def duration(value: object, field: str) -> float:
     """`"30s"`, `"3m"` or `"1h"` as seconds, refused unless above zero."""
     found = _DURATION.match(value) if isinstance(value, str) else None
     if found is None:
-        raise Invalid(field, f"{value!r} is not a duration such as 30s, 3m or 1h")
+        raise Invalid(field, "is not a duration such as 30s, 3m or 1h")
 
     seconds = float(found[1]) * _UNIT[found[2]]
     if seconds <= 0:
-        raise Invalid(field, f"{value!r} must be above zero")
+        raise Invalid(field, "must be above zero")
 
     return seconds
 
@@ -286,8 +286,8 @@ class Threshold(Rule):
     @classmethod
     def options(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
         reduce = raw.get("reduce")
-        if reduce not in _REDUCE:
-            raise Invalid("reduce", f"{reduce!r} is not one of {sorted(_REDUCE)}")
+        if not isinstance(reduce, str) or reduce not in _REDUCE:
+            raise Invalid("reduce", f"is not one of {sorted(_REDUCE)}")
 
         ops = [op for op in ("below", "above") if op in raw]
         if len(ops) != 1:
@@ -296,21 +296,21 @@ class Threshold(Rule):
         op = ops[0]
         value = raw[op]
         if isinstance(value, bool) or not isinstance(value, int | float):
-            raise Invalid(op, f"{value!r} is not a number")
+            raise Invalid(op, "is not a number")
 
         counts = {}
         for field in ("points", "of"):
             count = raw.get(field)
             if isinstance(count, bool) or not isinstance(count, int):
-                raise Invalid(field, f"{count!r} is not a whole number")
+                raise Invalid(field, "is not a whole number")
 
             counts[field] = count
 
         if counts["points"] < 1:
-            raise Invalid("points", f"{counts['points']} is below 1")
+            raise Invalid("points", "is below 1")
 
         if counts["points"] > counts["of"]:
-            raise Invalid("points", f"{counts['points']} is above of ({counts['of']})")
+            raise Invalid("points", "is above of")
 
         return {
             "reduce": reduce,

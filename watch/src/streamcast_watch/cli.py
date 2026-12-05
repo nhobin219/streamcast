@@ -105,7 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if not args.broker.startswith(("ws://", "wss://")):
-        print(f"--broker {args.broker!r} is not a ws:// or wss:// URI", file=sys.stderr)
+        print("--broker is not a ws:// or wss:// URI", file=sys.stderr)
         return 2
 
     try:

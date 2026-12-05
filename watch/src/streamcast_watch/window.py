@@ -49,7 +49,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from streamcast_watch import otel
+from streamcast_watch import names, otel
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -91,8 +91,11 @@ class Series:
         return None
 
     def label(self) -> str:
-        """For a notice: the name and attributes, never a value beyond them."""
-        inner = ", ".join(f"{key}={value}" for key, value in self.attributes)
+        """For a notice: the name and its identifying attributes
+        (`names.IDENTITY`), never another attribute's value."""
+        inner = ", ".join(
+            f"{key}={value}" for key, value in self.attributes if key in names.IDENTITY
+        )
         return f"{self.name}{{{inner}}}"
 
 

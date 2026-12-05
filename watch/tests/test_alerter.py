@@ -6,14 +6,15 @@ no sleeps, and each test names the moments it means.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.config import Settings
-from streamcast_watch.notify import Notice, NotifyFailed
-from streamcast_watch.rules import Finding, Match, Rule, Stale
-from streamcast_watch.window import Point, Series, Window
+from streamcast_watch.notify import LogNotifier, Notice, NotifyFailed
+from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold
+from streamcast_watch.window import Point, Series, Window, project
 
 T0 = 1_800_000_000.0
 MINUTE = 60.0
@@ -189,3 +190,45 @@ async def test_flapping_while_undeliverable_collapses():
         await a.tick(now)
 
     assert [n.subject for n in a.pending] == ["[ALARM] Flap"]
+
+
+async def test_a_notice_prints_only_identifying_attributes(caplog):
+    """A series keeps every attribute it was published with, but a notice and
+    the log line repeat only `names.IDENTITY`: the other attributes are the
+    publishing service's, and no rule asked for them."""
+    sentinel = "ATTRIBUTE_SENTINEL"
+    row = {
+        "time_unix_nano": int((T0 + 80) * 1e9),
+        "service": "other-service",
+        "name": "target",
+        "type": "gauge",
+        "value_int": 0,
+        "attributes": {
+            names.TARGET: {"string_value": "sortie-broker"},
+            "private.note": {"string_value": sentinel},
+        },
+    }
+    w = window()
+    w.add(project(int((T0 + 80) * 1e6), row), T0 + 80)
+    rule = Threshold(
+        name="Down",
+        stream="m",
+        match=Match(name="target"),
+        reduce="min",
+        op="below",
+        value=1.0,
+        period=MINUTE,
+        points=1,
+        of=1,
+        says="It is down.",
+    )
+    a = Alerter([rule], {"m": w}, {"m": View()}, LogNotifier(), Beats(), Settings())
+    with caplog.at_level(logging.INFO):
+        await a.tick(T0 + 100)
+
+    notices = [r.getMessage() for r in caplog.records if r.name.endswith("notify")]
+    assert len(notices) == 1
+    assert "target{watch.target=sortie-broker}" in notices[0]
+    assert caplog.records
+    for record in caplog.records:
+        assert sentinel not in f"{record.getMessage()} {record.args} {record.exc_text}"

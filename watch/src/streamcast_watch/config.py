@@ -8,10 +8,13 @@
          reduce: min, below: 1, period: 1m, points: 3, of: 5}
 
 **Everything a rules file can get wrong is refused at load**, naming the rule
-and the field: an unknown `kind`, a duplicate name, `points` above `of` or
+and the field, and never repeating a value it refused: an unknown `kind`, a duplicate name, `points` above `of` or
 below 1, a duration that is not above zero, a key no kind reads, and a metric
 name that is not one by OpenTelemetry's instrument name syntax
-(`otel.METRIC_NAME`). An alerter that starts is one whose every rule is well
+(`otel.METRIC_NAME`). A refused value is the file's own and can be of any
+length or hold anything, so an error says what the field is and the fixed
+grammar it was checked against, and nothing from the file but a rule name
+that fits `_NAMEABLE`. An alerter that starts is one whose every rule is well
 formed; one that cannot be built exits before it follows anything.
 
 **A metric name is checked by its grammar, never against a list.** Any
@@ -25,6 +28,7 @@ publishes is the deployment's to check, against its own publishers.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -49,6 +53,9 @@ _SHARED: Final = frozenset(
     {"name", "kind", "stream", "match", "says", "keep_firing_for"}
 )
 _MATCH: Final = frozenset({"name", "service", "attributes"})
+_NAMEABLE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+"""A rule name an error may repeat: bounded, and made of characters that carry
+nothing else. Any other name is not repeated; the rule is named by its place."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +139,9 @@ class RulesFile:
         try:
             data = yaml.safe_load(Path(path).read_text())
         except yaml.YAMLError as exc:
-            msg = f"{path}: not YAML: {exc}"
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}" if mark is not None else ""
+            msg = f"{path}: not valid YAML{where}"
             raise RulesError(msg) from None
 
         try:
@@ -157,7 +166,9 @@ class RulesFile:
         for index, entry in enumerate(entries, 1):
             label = (
                 f"rule {entry['name']!r}"
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                if isinstance(entry, dict)
+                and isinstance(entry.get("name"), str)
+                and _NAMEABLE.fullmatch(entry["name"])
                 else f"rule #{index}"
             )
             try:
@@ -183,7 +194,7 @@ def _text(raw: Mapping[str, Any], field: str, *, required: bool = True) -> str |
 
     if not isinstance(value, str) or not value:
         raise Invalid(
-            field, "is required, as text" if value is None else f"{value!r} is not text"
+            field, "is required, as text" if value is None else "is not text"
         )
 
     return value
@@ -191,17 +202,20 @@ def _text(raw: Mapping[str, Any], field: str, *, required: bool = True) -> str |
 
 def _rule(raw: object) -> RuleDefinition:
     if not isinstance(raw, dict):
-        raise Invalid("rule", f"{raw!r} is not a mapping")
+        raise Invalid("rule", "is not a mapping")
 
     name = _text(raw, "name")
     kind = _text(raw, "kind")
     if kind not in KINDS:
-        raise Invalid("kind", f"{kind!r} is not one of {sorted(KINDS)}")
+        raise Invalid("kind", f"is not one of {sorted(KINDS)}")
 
     cls = KINDS[kind]
-    unknown = set(raw) - _SHARED - cls.OPTIONS
+    allowed = _SHARED | cls.OPTIONS
+    unknown = set(raw) - allowed
     if unknown:
-        raise Invalid(sorted(unknown)[0], f"is not a key a {kind} rule reads")
+        raise Invalid(
+            "keys", f"has a key a {kind} rule does not read; it reads {sorted(allowed)}"
+        )
 
     keep = raw.get("keep_firing_for")
     return RuleDefinition(
@@ -223,20 +237,22 @@ def _match(raw: object) -> MatchDefinition:
 
     unknown = set(raw) - _MATCH
     if unknown:
-        raise Invalid("match", f"{sorted(unknown)[0]!r} is not a key match: reads")
+        raise Invalid(
+            "match", f"has a key match: does not read; it reads {sorted(_MATCH)}"
+        )
 
     metric = raw.get("name")
     if not isinstance(metric, str) or otel.METRIC_NAME.fullmatch(metric) is None:
         raise Invalid(
             "match",
-            f"metric name {metric!r} is not an OpenTelemetry instrument name: "
+            "name: is not an OpenTelemetry instrument name: "
             f"an ASCII letter, then at most 254 letters, digits, '_', '.', '-' "
             f"or '/'",
         )
 
     service = raw.get("service")
     if service is not None and not isinstance(service, str):
-        raise Invalid("match", f"service {service!r} is not text")
+        raise Invalid("match", "service: is not text")
 
     attributes = raw.get("attributes") or {}
     if not isinstance(attributes, dict):
@@ -244,7 +260,7 @@ def _match(raw: object) -> MatchDefinition:
 
     for key, value in attributes.items():
         if not isinstance(value, str | int | float | bool):
-            raise Invalid("match", f"attribute {key!r}: {value!r} is not a scalar")
+            raise Invalid("match", "attributes: a value is not text, a number or a boolean")
 
     return MatchDefinition(
         name=metric,
