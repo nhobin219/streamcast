@@ -156,6 +156,12 @@ class Finding:
     """For UNKNOWN, each cause that applies: the replay's seed, the series
     cap, a clock fault, or no row for longer than `max_lag`."""
 
+    clears: bool = True
+    """For OK, whether it may run a FIRING rule's clear timer. False when the
+    OK rests on nothing seen since this process started, only on the time
+    since then (`Stale`): it is definite, and still no evidence that what
+    an earlier process announced has ended."""
+
 
 class Rule(ABC):
     """One alert's condition over one stream, and what its notice says."""
@@ -194,6 +200,14 @@ class Rule(ABC):
         Raises `Invalid` naming the field.
         """
 
+    @classmethod  # noqa: B027 — a hook with nothing to check by default
+    def check(cls, options: Mapping[str, Any], keep_firing_for: float) -> None:
+        """The kind's checked options against the shared `keep_firing_for`.
+
+        Raises `Invalid` naming the fields, never their values. None by
+        default.
+        """
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.name!r})"
 
@@ -229,6 +243,19 @@ class Stale(Rule):
     arrives the window's own start stands in for one, so an alerter that can
     read nothing reads as stale `after` its start, and a broker stamp ahead
     of its arrival never makes a row look fresher than when it came.
+
+    **An OK with no row since the start does not clear.** Until a row taken
+    after `window.started` arrives, an OK says only that `after` has not
+    yet passed since this process started; for a rule an earlier process
+    announced FIRING, the outage it announced may be the same one. That OK
+    is `Finding.clears` false, so the alerter keeps the rule FIRING until a
+    row arrives (then `keep_firing_for` of OK clears it) or `after` passes
+    and it reads BREACH again, with no second ALARM.
+
+    **`keep_firing_for` is at least `after`** (`check`, at load). An OK
+    holds for `after` past the newest row whether or not another arrives,
+    so a shorter clear delay lets one row, after an outage that resumes at
+    once, send an OK the next `after` contradicts.
     """
 
     OPTIONS = frozenset({"after"})
@@ -247,6 +274,15 @@ class Stale(Rule):
 
         return {"after": duration(raw["after"], "after")}
 
+    @classmethod
+    def check(cls, options: Mapping[str, Any], keep_firing_for: float) -> None:
+        if keep_firing_for < options["after"]:
+            raise Invalid(
+                "keep_firing_for",
+                "is shorter than 'after'; a stale rule's keep_firing_for, "
+                "given or by default, must be at least its after",
+            )
+
     def holds(self, window: Window, now: float) -> Finding:
         evidence = window.evidence(self.name)
         assert isinstance(evidence, Newest)
@@ -261,6 +297,7 @@ class Stale(Rule):
         return Finding(
             Verdict.BREACH if age >= self.after else Verdict.OK,
             (f"{seen}; {_span(age)} without one, against {_span(self.after)}",),
+            clears=newest is not None and newest > window.started,
         )
 
 

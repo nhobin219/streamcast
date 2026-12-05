@@ -44,7 +44,8 @@ before the first row's time plus 2S as complete. A resume after a drop says
 nothing: it continues the same gapless delivery. A live-only subscription
 (a stream with no log, so no offset to resume at) starts an epoch every
 time, seeded, because whatever the broker took while it was away is lost.
-`Window.live` says whether the replay is over, for `describe` only.
+`Window.live` says whether the replay is over, for `describe` only;
+`Window.replayed` says that one has ended since the start, and stays set.
 
 **After a drop, resume; after a refusal, re-seed.** A dropped connection
 (`TooSlow`, a broker restart, the network) reconnects with backoff, 1 s
@@ -254,6 +255,7 @@ class Follower:
 
     def _caught_up(self, end: int | None) -> None:
         self.window.live = True
+        self.window.replayed = True
         log.info("%s: replay over at %s; following live", self.uri, end)
 
     def _unreadable(self, offset: int | None) -> None:

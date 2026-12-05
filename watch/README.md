@@ -73,17 +73,22 @@ rules:
 
 Every rule has `name` (unique), `kind`, `stream`, and `match`. A match takes the metric
 `name`, and optionally the row's `service` and `attributes` equalities. A rule may also
-have `says`, the notice's text, and `keep_firing_for`, 5m by default.
+have `says`, the notice's text, and `keep_firing_for`, 5m by default. A `stale` rule's
+`keep_firing_for` must be at least its `after`, so one longer than 5m sets it.
 
 | Kind | Holds when |
 |---|---|
-| `stale` (`after`) | no matching row reached the broker in the last `after`, counting from the alerter's start until a row does |
+| `stale` (`after`) | no matching row reached the broker in the last `after`, counting from the alerter's start until a row does. Until a row taken after the start arrives, its OK does not run a FIRING rule's clear timer (below) |
 | `threshold` (`reduce`, `below` or `above`, `period`, `points`, `of`) | at least `points` of `of` `period`-long buckets breach. Buckets are aligned to `period` by when the value was observed (`time_unix_nano`), and each reduces to one number by `min`, `max` or `increase`. `increase` is per series and summed: the bucket's last value minus the series' last value in its newest earlier bucket (going back at most one bucket before the window), a fall counting as 0. A recreated pod is a new series by its `k8s.pod.uid`. A bucket with no row does not breach; absence is `stale`'s job. It reads OK only on complete evidence, and is otherwise UNKNOWN (below) |
 
 Durations are `30s`, `3m`, `1h`. The file is checked as a whole at start. A rules file
 with an unknown `kind`, a duplicate name, `points` above `of` or below 1, a duration
-not above zero, a key no kind reads, or a metric name that is not one makes `alert`
-exit with status 2. The message names the rule and the field.
+not above zero, a `stale` rule whose `keep_firing_for` is shorter than its `after`, a
+key no kind reads, or a metric name that is not one makes `alert` exit with status 2.
+The message names the rule and the field, or both fields, and never their values. A
+`stale` rule reads OK for `after` past its newest row whether or not another arrives,
+so a shorter clear delay would let one row, after an outage that resumes at once,
+send an OK the next `after` contradicts.
 
 **A metric name is checked by its grammar, never against a list**: OpenTelemetry's
 instrument name syntax (`streamcast_watch.otel.METRIC_NAME`), an ASCII letter followed
@@ -166,6 +171,10 @@ OK to FIRING sends one `[ALARM] <rule>`. FIRING to OK sends one `[OK] <rule>`, o
 the rule has read OK for `keep_firing_for` without a break. UNKNOWN sends nothing,
 keeps a FIRING rule firing, and restarts that clear timer: a rule that cannot be
 evaluated is never taken to have cleared. Nothing is sent again while the state holds.
+A `stale` rule's OK with no row since the alerter started restarts the clear timer
+too: it says only that `after` has not passed since the start, so a rule restored
+FIRING (below) stays firing through an outage that has not changed, until a row
+arrives or `after` passes and it reads BREACH again, with no second ALARM.
 
 After `unknown_after` (20, five minutes) UNKNOWN evaluations in a row, one
 `[UNKNOWN] <rule>` names the causes: the replay's seed and until when, the series
@@ -188,8 +197,12 @@ ALARM, and UNKNOWN, EVALUABLE, UNKNOWN as one UNKNOWN.
 Delivery is the `Notifier` seam: `async send(notice)`, raising `NotifyFailed`.
 `LogNotifier` writes notices to the log. An outside liveness check is the `Liveness`
 seam: `async beat(now)`, called at most once a minute, only after an evaluation in which
-every rule was evaluated, and only while no notice has waited more than two minutes.
-`NoLiveness` does nothing. Implementations for a cloud live in a module of their own
+every rule was evaluated, only while no rule has been UNKNOWN for `unknown_after`
+evaluations in a row or more (the count that sends `[UNKNOWN]`), and only while no
+notice has waited more than two minutes. So a rule that stays blind stops the beat as
+well as notifying, and the beat resumes at the first evaluation in which every rule is
+definite again. The beat never asks whether the broker is connected: a `stale` rule
+reads a broker outage definitely, as BREACH, and keeps it. `NoLiveness` does nothing. Implementations for a cloud live in a module of their own
 (`aws`, below), so the rest of the code does not change between clouds.
 
 ## How it follows a stream
@@ -264,8 +277,9 @@ and the field, never the value.
 **What it may read.** It reads the API with the service account's mounted token,
 read again for every request because Kubernetes rotates it, and the mounted CA, which
 it requires: it never sends the token to a server it cannot verify. It only ever
-sends `GET`. Its Role in each target's namespace needs `get` and `list` on `pods` and
-`list` on `discovery.k8s.io` `endpointslices`, and nothing else: no Secret, no
+sends `GET`, and only to collections (pods by label selector, EndpointSlices by
+Service), never to one named object. Its Role in each target's namespace needs `list`
+on `pods` and `list` on `discovery.k8s.io` `endpointslices`, and nothing else: no Secret, no
 ClusterRole, no write verb. A failure is logged as an HTTP status or a failure's kind,
 never a response body. It holds no cloud credential.
 
@@ -275,14 +289,27 @@ A restarted alerter has nothing on disk, so it keeps what it has told a person o
 stream. After an ALARM or OK is **delivered**, it publishes `watch.alert.announced`
 (gauge, 1 for ALARM, 0 for OK, attribute `watch.rule`, `service`
 `streamcast-watch-alerter`) to the rule's stream, and publishes every rule's state again
-every minute. On start the bounded replay brings it back: each stream's rules wait
-until its follower has replayed once (at most `restore_within`, 60 s), then every rule
-last announced FIRING starts FIRING. So a rule that still holds sends no second
-ALARM, one that cleared sends its OK, and one that cannot be evaluated stays FIRING.
-UNKNOWN and EVALUABLE are not recorded. The record follows the delivery, so a crash
-between the two sends a notice twice, never loses one; with no replay at all, a rule
-that holds sends its ALARM again. Nothing is published before the replay, so a new
-process cannot overwrite a 1 it has not read yet.
+every minute. On start the bounded replay brings it back. A stream is restored when
+its follower's replay ends, and only then: every rule last announced FIRING, and not
+announced since by this process, becomes FIRING. So a rule that still holds sends no
+second ALARM, one that cleared sends its OK, and one that cannot be evaluated stays
+FIRING. UNKNOWN and EVALUABLE are not recorded.
+
+If the replay has not ended `restore_within` (60 s) after the start, the stream's rules
+are evaluated anyway, in fallback, so an unreachable broker is still alerted on. That
+is not a restore: nothing is published until the replay ends, so a new process never
+overwrites a 1 it has not read, and when the replay does end, however late, its state
+is reconciled. A rule announced FIRING that now reads OK sends its OK after
+`keep_firing_for`. An ALARM this process queued and has not delivered is withdrawn,
+since the person already has one; an ALARM it already delivered in fallback is the one
+duplicate, and nothing more is sent for it. A replay that never ends is never restored,
+and nothing is ever published. The record follows the delivery, so a crash between the
+two sends a notice twice, never loses one; with no replay at all, a rule that holds
+sends its ALARM again. Delivery is at least once.
+
+**One alerter per stream at a time is a prerequisite**: one replica, replaced with
+`strategy: Recreate`. Nothing coordinates two: each would restore before the other
+announced, both would notify, and each would publish its own state over the other's.
 
 ## The AWS seam
 
@@ -296,9 +323,10 @@ EKS); nothing reads or holds a key.
 - **`CloudWatchLiveness`** (`--liveness cloudwatch`) puts `Alive = 1` in namespace
   `Watch/Alerter`, dimension `Alerter = sortie`, once a minute. It needs
   `cloudwatch:PutMetricData`. The alerter beats only after an evaluation in which every
-  rule was evaluated, and not while a notice has waited more than two minutes, so an
-  alarm on the metric's `SampleCount` says "not evaluating, or not delivering". It
-  never depends on the broker. The region is the topic's when one is given.
+  rule was evaluated, not while a rule has been UNKNOWN for `unknown_after`
+  evaluations, and not while a notice has waited more than two minutes, so an alarm on
+  the metric's `SampleCount` says "not evaluating, blind, or not delivering". It never
+  depends on the broker's connection. The region is the topic's when one is given.
 
 A refusal leaves the seam as the error's class and HTTP status, never AWS's message,
 which can quote the topic's ARN; no log line holds the ARN. Every call is bounded:
@@ -319,14 +347,16 @@ streamcast-watch spec --stream NAME
 can run `kubectl exec … -- streamcast-watch notify-test` with no arguments and test the
 very path its alerter delivers through. `notify-test` sends one `[TEST]` notice and
 exits 0 once it is delivered, 1 if not. `alert` and `publish` serve `GET /healthz` on
-`--health-port` (0 for none): 200 while the evaluation loop ticked within 45 s, or an
-iteration finished within 150 s; neither asks the broker. Every command checks its
-arguments and files before it connects to anything, and no error repeats a refused
-value.
+`--health-port` (0 for none, at most 65535): 200 while the evaluation loop ticked
+within 45 s, or an iteration finished within 150 s; neither asks the broker. Every
+command checks its arguments and files before it connects to anything, and no error
+repeats a refused value, `--health-port`'s included.
 
 `docker/watch.Dockerfile` builds one image with both commands and the `aws` extra, and
 without the broker: Python 3.12, user `10001:10001`, entry point `streamcast-watch`,
-nothing written at run time, so it runs with a read-only root filesystem.
+nothing written at run time, so it runs with a read-only root filesystem. Its Python
+and uv images are pinned by the digest of their multi-platform index, with the tag
+each was read from in a comment beside it.
 
 ## The metrics schema
 

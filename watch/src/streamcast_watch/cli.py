@@ -28,8 +28,10 @@ path its alerter uses.
 
 **No error repeats a refused value.** A rules or targets file is refused
 naming the entry and the field; a bad `--broker`, `--stream`, `--topic-arn`,
-`--notifier` or `--liveness` with a fixed sentence; and argparse's own
-messages, which quote what they refuse, are replaced (`_Parser`).
+`--notifier`, `--liveness` or `--health-port` with a fixed sentence (each
+`type=` is a parser of this module's, never argparse's `int`, whose message
+quotes the value); and argparse's own messages, which quote what they
+refuse, are replaced (`_Parser`).
 
 `spec` prints `{"<stream>": {"name": ..., "schema": ...}}` with the OTel
 metrics schema from its one home (`streamcast_watch.otel`), the body a
@@ -134,6 +136,20 @@ def _one_of(choices: Sequence[str]) -> Callable[[str], str]:
     return check
 
 
+_PORT: Final = re.compile(r"[0-9]{1,5}")
+
+
+def _port(value: str) -> int:
+    """A TCP port, 0 to 65535, refused with a fixed sentence: argparse's own
+    `type=int` message quotes the value."""
+    if _PORT.fullmatch(value) is None or int(value) > 65535:
+        # argparse adds the option's name; the value is not repeated.
+        msg = "is not a port, 0 to 65535"
+        raise argparse.ArgumentTypeError(msg)
+
+    return int(value)
+
+
 def parser(environ: Mapping[str, str] = os.environ) -> argparse.ArgumentParser:
     top = _Parser(
         prog="streamcast-watch", description="Alert on rules over streamcast streams."
@@ -169,7 +185,12 @@ def parser(environ: Mapping[str, str] = os.environ) -> argparse.ArgumentParser:
         default=environ.get(ENV_LIVENESS, "none"),
         help=f"one of {', '.join(LIVENESS)} (default: ${ENV_LIVENESS}, else none)",
     )
-    alert.add_argument("--health-port", type=int, default=HEALTH_PORT)
+    alert.add_argument(
+        "--health-port",
+        type=_port,
+        default=HEALTH_PORT,
+        help=f"where /healthz listens, 0 for nowhere (default: {HEALTH_PORT})",
+    )
 
     publish = commands.add_parser(
         "publish", help="publish what Kubernetes says of each target"
@@ -177,7 +198,12 @@ def parser(environ: Mapping[str, str] = os.environ) -> argparse.ArgumentParser:
     publish.add_argument("--targets", required=True, help="the targets file (YAML)")
     publish.add_argument("--broker", required=True, help="the broker, ws://host:port")
     publish.add_argument("--stream", required=True, help="the metrics stream")
-    publish.add_argument("--health-port", type=int, default=HEALTH_PORT)
+    publish.add_argument(
+        "--health-port",
+        type=_port,
+        default=HEALTH_PORT,
+        help=f"where /healthz listens, 0 for nowhere (default: {HEALTH_PORT})",
+    )
 
     test = commands.add_parser(
         "notify-test", help="send one [TEST] notice through the notifier"

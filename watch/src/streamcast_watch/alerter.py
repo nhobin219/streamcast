@@ -12,7 +12,10 @@ is OK or FIRING; each evaluation's verdict is BREACH, OK or UNKNOWN
 * BREACH: OK to FIRING sends one ALARM, and the clear timer stops.
 * OK starts the clear timer, or lets it run. FIRING clears, with one OK,
   only once the verdict has been OK for the rule's `keep_firing_for` (5
-  minutes by default) without a break.
+  minutes by default) without a break. An OK that rests on nothing seen
+  since this process started (`Finding.clears` false: a `Stale` rule before
+  its first row and before its `after`) restarts the timer instead, so a
+  rule restored FIRING stays firing through an outage that has not changed.
 * UNKNOWN sends nothing and restarts the clear timer: a rule that cannot be
   evaluated is never taken to have cleared, so a FIRING rule stays firing.
 
@@ -39,19 +42,48 @@ outside alarm says the alerter cannot deliver.
 **At start every rule is OK**, unless the stream says otherwise. Without
 `announcements`, nothing has been announced, and a rule that holds sends its
 ALARM even if an earlier process sent the same one before it restarted. With
-them (`announce.StreamAnnouncer`), a stream's rules are not evaluated until
-its follower has finished the replay once, or `restore_within` (60 s) has
-passed since the window started, whichever comes first; then every rule last
-announced FIRING starts FIRING, so a restart does not send its ALARM again
-and does send its OK once it clears. Each delivered ALARM and OK is handed to
-the announcements after it is delivered, never before: notify, then record.
-If nothing could be replayed, a rule that holds sends its ALARM again:
-delivery is at least once.
+them (`announce.StreamAnnouncer`), a stream is **restored** once its
+follower's replay has ended (`Window.replayed`): everything an earlier
+process announced has then arrived. Its rules are evaluated from then, or
+from `restore_within` (60 s) after the window started if the replay has not
+ended by then: a **fallback** that lets a broker that cannot be reached be
+alerted on, and is not a restoration. In fallback the announcements are not
+this process's to publish, so nothing it writes can cover what an earlier
+process announced and this one has not read; what it delivers is held until
+the replay ends.
 
-**The liveness beat says rules are being evaluated.** It is sent from the
-evaluation loop, after an evaluation in which every rule was evaluated, so a
-process that is alive but not evaluating (waiting to restore, or stuck) does
-not beat.
+**At the restore, the replayed state is reconciled**, however late it
+comes. Each rule an earlier process last announced FIRING, and for which
+this process has delivered no ALARM or OK of its own:
+
+* with no ALARM or OK of its own pending, starts or becomes FIRING, so it
+  sends no second ALARM while it holds and sends its OK once it has read OK
+  for `keep_firing_for`;
+* with its own ALARM pending, undelivered, has that ALARM withdrawn: the
+  person already has one. An OK queued behind it stays, and clears the
+  earlier process's ALARM.
+
+An ALARM this process delivered in fallback, before the replay ended, may
+repeat the earlier process's: that is the at-least-once case, and nothing
+more is sent for it. Each delivered ALARM and OK is handed to the
+announcements after it is delivered, never before: notify, then record. If
+nothing can be replayed, a rule that holds sends its ALARM again: delivery
+is at least once. All of this assumes one alerter per stream at a time
+(one replica, replaced with `Recreate`): two would each restore the other's
+silence and both notify.
+
+**The liveness beat says rules are being evaluated, and can be.** It is sent
+from the evaluation loop, after an evaluation in which every rule was
+evaluated and no rule has been UNKNOWN for `unknown_after` evaluations in a
+row or more: the same count that sends [UNKNOWN]. A process that is alive
+but not evaluating (waiting for the replay or `restore_within`, or stuck)
+does not beat, and neither does one with a rule that has been blind that
+long, so the outside alarm says what [UNKNOWN] says even if no one reads
+it. The beat resumes at the first evaluation in which every rule is
+definite, or UNKNOWN for fewer evaluations than that. It does not read the
+broker's connection: a rule that is definite without the broker (`Stale`
+reading an outage as BREACH) keeps the beat, since the outage is what the
+alerter exists to report.
 """
 
 from __future__ import annotations
@@ -144,6 +176,8 @@ class Alerter:
         self._stream = {rule.name: rule.stream for rule in self.rules}
         self._announcements = announcements
         self._restored: set[str] = set()
+        self._fallback: set[str] = set()
+        """Streams evaluated since `restore_within` passed, not yet restored."""
         self._pending: list[_Pending] = []
         self.last_tick: float | None = None
         self._last_beat: float | None = None
@@ -168,8 +202,17 @@ class Alerter:
             await self._sleep(self._settings.evaluate_every)
 
     def restored(self, stream: str) -> bool:
-        """Whether `stream`'s rules are evaluated yet (see the module)."""
+        """Whether `stream`'s announced state is restored (see the module):
+        never by `restore_within` alone."""
         return self._announcements is None or stream in self._restored
+
+    def blind(self) -> bool:
+        """Whether a rule has been UNKNOWN for `unknown_after` evaluations in
+        a row or more, which withholds the beat."""
+        return any(
+            status.unknown_run >= self._settings.unknown_after
+            for status in self._status.values()
+        )
 
     async def tick(self, now: float) -> None:
         for window in self._windows.values():
@@ -185,33 +228,73 @@ class Alerter:
 
         await self._deliver(now)
         self.last_tick = now
-        if evaluated:
+        if evaluated and not self.blind():
             await self._beat(now)
 
     def _restore(self, stream: str, now: float) -> bool:
-        """Whether `stream`'s rules may be evaluated, restoring their
-        announced state the first time they may."""
+        """Whether `stream`'s rules may be evaluated: restoring their
+        announced state once the replay has ended, and evaluating them in
+        fallback once `restore_within` has passed without that."""
         if self.restored(stream):
             return True
 
         assert self._announcements is not None
         window = self._windows[stream]
-        if not window.live and now - window.started < self._settings.restore_within:
+        if window.replayed:
+            self._reconcile(stream, self._announcements.restore(stream))
+            self._restored.add(stream)
+            self._fallback.discard(stream)
+            return True
+
+        if stream in self._fallback:
+            return True
+
+        if now - window.started < self._settings.restore_within:
             return False
 
-        firing = self._announcements.restore(stream)
-        for rule in self.rules:
-            if rule.stream == stream and rule.name in firing:
-                self._status[rule.name].firing = True
-
-        self._restored.add(stream)
-        log.info(
-            "%s: %s; %d rule(s) restored as FIRING",
+        self._fallback.add(stream)
+        log.warning(
+            "%s: no replay within restore_within (%gs); evaluating its rules "
+            "without what was announced before, and publishing nothing until "
+            "the replay ends",
             stream,
-            "replay over" if window.live else "no replay within restore_within",
-            len(firing),
+            self._settings.restore_within,
         )
         return True
+
+    def _reconcile(self, stream: str, firing: frozenset[str]) -> None:
+        """The replay has ended: take each rule an earlier process announced
+        FIRING, and this one has not announced since, as FIRING (see the
+        module)."""
+        withdrawn = 0
+        for rule in self.rules:
+            if rule.stream != stream or rule.name not in firing:
+                continue
+
+            mine = next(
+                (
+                    entry
+                    for entry in self._pending
+                    if entry.notice.rule == rule.name
+                    and entry.notice.state in _PAIRS["ALARM"]
+                ),
+                None,
+            )
+            if mine is None:
+                self._status[rule.name].firing = True
+            elif mine.notice.state == "ALARM":
+                # Undelivered, and the earlier process's ALARM is already
+                # with the person: this one would be its duplicate.
+                self._pending.remove(mine)
+                withdrawn += 1
+
+        log.info(
+            "%s: replay over; %d rule(s) restored as FIRING, %d queued ALARM(s) "
+            "withdrawn as already announced",
+            stream,
+            len(firing),
+            withdrawn,
+        )
 
     # -- state ---------------------------------------------------------------------
 
@@ -243,6 +326,10 @@ class Alerter:
             return
 
         if not status.firing:
+            return
+
+        if not finding.clears:
+            status.ok_since = None
             return
 
         if status.ok_since is None:

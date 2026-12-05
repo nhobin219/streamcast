@@ -17,13 +17,19 @@ rule's announced state where it was.
 stream's window takes the announced rows the follower replays — the follower
 asks the broker for `watch.alert.announced` beside the rules' own metrics —
 and keeps, per rule, the newest by observation time: one number per rule,
-never the rows. Once the stream's replay is over (or `restore_within` has
-passed, for a broker that cannot be reached), the alerter marks every rule
-announced FIRING as FIRING before it first evaluates it, so:
+never the rows. Once the stream's replay has ended (`Window.replayed`), and
+never before, the alerter restores it and reconciles each rule announced
+FIRING, so:
 
 * a rule announced FIRING that still holds sends nothing again;
 * one that has cleared sends its OK, after `keep_firing_for` of OK;
 * one that cannot be evaluated (UNKNOWN) stays FIRING and sends no OK.
+
+This holds however late the replay ends. Past `restore_within` the alerter
+evaluates its rules without it (a fallback, for a broker that cannot be
+reached), and an ALARM or OK it delivers then is held here, not published:
+at the restore it is merged in, as newer than anything an earlier process
+announced, and the rest of the stream's state comes from the replay.
 
 UNKNOWN and EVALUABLE notices are not recorded: they say whether a rule can be
 evaluated, not whether it holds, so a restart never sends an OK for a rule it
@@ -32,7 +38,9 @@ holds sends its ALARM again. Delivery is at least once.
 
 **Nothing is published before the restore.** Until then this process does not
 know what was announced, and a 0 published from ignorance would erase a 1 the
-next restart needs. Publishing runs in its own task and never in the
+next restart needs; so would a fallback that never sees the replay end, which
+therefore never publishes. One alerter per stream at a time is assumed: a
+second would publish its own state over the first's. Publishing runs in its own task and never in the
 alerter's evaluation, so a broker that hangs cannot stop rules from being
 evaluated or the liveness beat that depends on it.
 """
@@ -66,13 +74,15 @@ class Announcements(Protocol):
     """What the `Alerter` needs: the replayed state, and a delivered notice."""
 
     def restore(self, stream: str) -> frozenset[str]:
-        """The rules on `stream` last announced FIRING, as replayed so far;
-        from this call on, the stream's announced state is this process's to
-        publish."""
+        """Called once `stream`'s replay has ended: the rules on it an
+        earlier process last announced FIRING and this process has delivered
+        no ALARM or OK for. From this call on, the stream's announced state
+        is this process's to publish."""
         ...
 
     def delivered(self, stream: str, rule: str, *, firing: bool) -> None:
-        """An ALARM (`firing`) or an OK for `rule` was delivered."""
+        """An ALARM (`firing`) or an OK for `rule` was delivered; held, and
+        not published, until `restore`."""
         ...
 
 
@@ -139,6 +149,10 @@ class StreamAnnouncer:
         """Per restored stream, each rule's announced state: this process's
         to publish."""
 
+        self._held: dict[str, dict[str, bool]] = {}
+        """Per stream not yet restored, what this process delivered: at most
+        one entry per rule."""
+
         self._wake = asyncio.Event()
         self._failing: dict[str, str] = {}
 
@@ -148,13 +162,25 @@ class StreamAnnouncer:
 
     def restore(self, stream: str) -> frozenset[str]:
         heard = self._heard[stream].newest
-        state = {rule: heard.get(rule, (0.0, False))[1] for rule in self._on[stream]}
-        self._state[stream] = state
+        held = self._held.pop(stream, {})
+        earlier = {
+            rule
+            for rule in self._on[stream]
+            if rule not in held and heard.get(rule, (0.0, False))[1]
+        }
+        self._state[stream] = {
+            rule: held[rule] if rule in held else rule in earlier
+            for rule in self._on[stream]
+        }
         self._wake.set()
-        return frozenset(rule for rule, firing in state.items() if firing)
+        return frozenset(earlier)
 
     def delivered(self, stream: str, rule: str, *, firing: bool) -> None:
-        self._state.setdefault(stream, {})[rule] = firing
+        if stream not in self._state:
+            self._held.setdefault(stream, {})[rule] = firing
+            return
+
+        self._state[stream][rule] = firing
         self._wake.set()
 
     async def run(self) -> None:

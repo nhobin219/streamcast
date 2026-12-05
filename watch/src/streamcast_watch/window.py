@@ -476,6 +476,12 @@ class Window:
         """Whether the follower is connected and past its replay's end. For
         `Follower.describe` only: no verdict reads it; `coverage` is what a
         verdict trusts."""
+        self.replayed = False
+        """Whether a replay has ended since this window started: every row the
+        stream held when the follower first subscribed has been delivered.
+        Set with `live` and never cleared, so a drop after the replay's end
+        does not hide that it ended. The `Alerter` reads it to know that
+        what an earlier process announced has all arrived."""
         self._watched = tuple(watched)
         self._evidence = {w.rule: w.evidence for w in self._watched}
         if len(self._evidence) != len(self._watched):

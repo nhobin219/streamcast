@@ -16,16 +16,16 @@ import streamcast_client
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.announce import StreamAnnouncer
-from streamcast_watch.config import Settings, build_windows
+from streamcast_watch.config import RulesFile, Settings, build_rules, build_windows
 from streamcast_watch.follow import Follower
-from streamcast_watch.notify import Notice
-from streamcast_watch.rules import Finding, Match, Rule, Verdict
+from streamcast_watch.notify import Notice, NotifyFailed
+from streamcast_watch.rules import Finding, Match, Rule, Stale, Verdict
 from streamcast_watch.sink import StreamSink
-from streamcast_watch.window import Newest
+from streamcast_watch.window import Newest, Point, Series
 from watch_support import STREAM, until
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
 SETTINGS = Settings(backoff_min=0.01, backoff_max=0.05)
 
@@ -209,3 +209,270 @@ async def test_nothing_is_evaluated_or_announced_before_the_replay(broker, tmp_p
     await second.alerter.tick(second.started + SETTINGS.restore_within)
     assert [n.subject for n in second.notices.sent] == ["[ALARM] Broken"]
     assert second.beats.at == [second.started + SETTINGS.restore_within]
+
+
+# -- a restart whose replay is slow, or never ends ---------------------------------
+#
+# Driven without a broker: the window is fed the previous process's announced
+# row by hand, and `Window.replayed` is set where the follower would set it,
+# so each test names the order in which the replay and the evaluations meet.
+
+T0 = 1_800_000_000.0
+BEAT = Series(names.HEARTBEAT, names.PUBLISHER, ())
+
+
+class Batches:
+    """A sink that keeps what the announcer published, batch by batch."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, int]] = []
+
+    async def send(self, rows: Sequence[Mapping[str, object]]) -> None:
+        batch: dict[str, int] = {}
+        for row in rows:
+            attributes, value = row["attributes"], row["value_int"]
+            assert isinstance(attributes, dict) and isinstance(value, int)
+            batch[attributes[names.RULE]["string_value"]] = value
+
+        self.sent.append(batch)
+
+
+class Refusing(Recording):
+    """Refuses the first `failures` sends, then delivers."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    async def send(self, notice: Notice) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise NotifyFailed("HTTP 503")
+
+        await super().send(notice)
+
+
+class Restarted:
+    """One alerter process started at T0, its announcer publishing to a
+    recording sink, its window fed by the test."""
+
+    def __init__(
+        self,
+        rule: Rule,
+        notices: Recording | None = None,
+        settings: Settings = SETTINGS,
+    ) -> None:
+        self.rule = rule
+        self.notices = notices or Recording()
+        self.beats = _Beats()
+        self.sink = Batches()
+        self.announcer = StreamAnnouncer([rule], {STREAM: self.sink})
+        self.windows = build_windows(
+            [rule],
+            settings,
+            T0,
+            extra={STREAM: [self.announcer.watched(STREAM)]},
+        )
+        self.window = self.windows[STREAM]
+        self.alerter = Alerter(
+            [rule],
+            self.windows,
+            {},
+            self.notices,
+            self.beats,
+            settings,
+            announcements=self.announcer,
+        )
+
+    def replay(self, *, firing: bool, at: float = T0 - 30) -> None:
+        """The previous process's announced row arrives, then the replay ends."""
+        series = Series(names.ANNOUNCED, names.ALERTER, ((names.RULE, self.rule.name),))
+        self.window.add(Point(at, at, series, int(firing)), at)
+        # As the follower's `_caught_up` does, at the broker's mark.
+        self.window.replayed = True
+        self.window.live = True
+
+    def subjects(self) -> list[str]:
+        return [n.subject for n in self.notices.sent]
+
+
+def silent(**shared: Any) -> Stale:  # noqa: ANN401
+    return Stale(
+        name="Silent",
+        stream=STREAM,
+        match=Match(name=names.HEARTBEAT, service=names.PUBLISHER),
+        after=180.0,
+        **shared,
+    )
+
+
+def switch(verdict: Verdict) -> Switch:
+    return Switch(verdict, name="Broken", stream=STREAM, match=Match(names.SERVING))
+
+
+async def test_a_late_replay_still_sends_the_ok_it_owes():
+    """The review's reproduction (finding 2): a real `Stale`, the replay
+    unfinished at `restore_within`, so the rule is evaluated in fallback.
+    The announcer publishes nothing then, so it cannot write a 0 over the
+    previous process's 1. The 1 arrives and the replay ends; heartbeats
+    arrive on every tick. The rule is reconciled to FIRING, publishes 1,
+    and sends its OK `keep_firing_for` after the first heartbeat, then
+    publishes 0.
+    Falsified by publishing before the replay ends (a 0 is published at
+    60 s), and by never reconciling a late replay (no OK through 661 s)."""
+    p = Restarted(silent())
+    await p.alerter.tick(T0 + SETTINGS.restore_within)
+    await p.announcer.publish()
+    assert p.sink.sent == []
+    assert not p.alerter.restored(STREAM)
+
+    p.replay(firing=True)
+    now = T0 + 75
+    await p.alerter.tick(now)
+    assert p.alerter.restored(STREAM)
+    assert p.alerter.firing("Silent")
+    await p.announcer.publish()
+    assert p.sink.sent == [{"Silent": 1}]
+
+    now += 15
+    while now <= T0 + 661:
+        p.window.add(Point(now, now, BEAT, 1), now)
+        await p.alerter.tick(now)
+        now += 15
+
+    assert p.subjects() == ["[OK] Silent"]
+    assert p.notices.sent[0].at == T0 + 90 + p.rule.keep_firing_for
+    await p.announcer.publish()
+    assert p.sink.sent[-1] == {"Silent": 0}
+
+
+async def test_a_late_replay_withdraws_an_alarm_not_yet_sent():
+    """The review's other order: a breach evaluated in fallback queues an
+    ALARM, which the notifier refuses; then the previous process's ALARM
+    arrives with the replay's end. The queued ALARM would be a second one,
+    so it is withdrawn: nothing is ever sent, the rule stays FIRING, and
+    the announced state stays 1. Falsified by not withdrawing it (the
+    ALARM goes out on its retry)."""
+    p = Restarted(switch(Verdict.BREACH), Refusing(1))
+    await p.alerter.tick(T0 + SETTINGS.restore_within)
+    assert [n.subject for n in p.alerter.pending] == ["[ALARM] Broken"]
+    assert p.subjects() == []
+
+    p.replay(firing=True)
+    for tick in range(1, 41):
+        await p.alerter.tick(T0 + SETTINGS.restore_within + 15 * tick)
+
+    assert p.subjects() == []
+    assert p.alerter.pending == []
+    assert p.alerter.firing("Broken")
+    await p.announcer.publish()
+    assert p.sink.sent == [{"Broken": 1}]
+
+
+async def test_an_alarm_sent_in_fallback_is_the_one_duplicate():
+    """The accepted at-least-once case: the fallback's ALARM was delivered
+    before the replay ended, so the person has two. Nothing more is sent
+    for it, nothing is published until the replay ends, and then what is
+    published is this process's own 1. Falsified by publishing in fallback
+    (a batch before the replay ends)."""
+    p = Restarted(switch(Verdict.BREACH))
+    await p.alerter.tick(T0 + SETTINGS.restore_within)
+    assert p.subjects() == ["[ALARM] Broken"]
+    await p.announcer.publish()
+    assert p.sink.sent == []
+
+    p.replay(firing=True)
+    for tick in range(1, 41):
+        await p.alerter.tick(T0 + SETTINGS.restore_within + 15 * tick)
+
+    assert p.subjects() == ["[ALARM] Broken"]
+    await p.announcer.publish()
+    assert p.sink.sent == [{"Broken": 1}]
+
+
+async def test_a_replay_that_never_ends_never_publishes():
+    """The broker is never reached: the rule is evaluated from
+    `restore_within` on and its ALARM is sent (at least once), the beat
+    runs, and for an hour nothing is published and the stream is never
+    marked restored. Falsified by treating the timeout as the restore
+    (`restored` is true and a batch of 1 is published)."""
+    p = Restarted(switch(Verdict.BREACH))
+    now = T0
+    while now <= T0 + 3600:
+        await p.alerter.tick(now)
+        await p.announcer.publish()
+        now += 15
+
+    assert p.subjects() == ["[ALARM] Broken"]
+    assert not p.alerter.restored(STREAM)
+    assert p.sink.sent == []
+    assert p.beats.at[0] == T0 + SETTINGS.restore_within
+    assert len(p.beats.at) == 60
+
+
+async def test_a_restored_stale_alarm_holds_through_an_unchanged_outage():
+    """The review's reproduction (finding 3, part a), built directly so the
+    load-time check does not refuse it: `after` 3m, `keep_firing_for` 30s,
+    restored FIRING, and no heartbeat. Ticks at 0, 30 and 180 s, and on
+    for an hour, send nothing: the outage never cleared. Then heartbeats
+    return, and the OK goes out `keep_firing_for` after the first of
+    them. Falsified by letting an OK that rests on no row since the start
+    run the clear timer (OK at 30 s, ALARM at 180 s)."""
+    p = Restarted(silent(keep_firing_for=30.0))
+    p.replay(firing=True)
+    for now in (T0, T0 + 30, T0 + 180):
+        await p.alerter.tick(now)
+
+    now = T0 + 195
+    while now <= T0 + 3600:
+        await p.alerter.tick(now)
+        now += 15
+
+    assert p.subjects() == []
+    assert p.alerter.firing("Silent")
+
+    back = now
+    while now <= back + 60:
+        p.window.add(Point(now, now, BEAT, 1), now)
+        await p.alerter.tick(now)
+        now += 15
+
+    assert p.subjects() == ["[OK] Silent"]
+    assert p.notices.sent[0].at == back + 30
+
+
+async def test_an_accepted_stale_rule_sends_nothing_through_an_outage(tmp_path):
+    """The review's reproduction through the rules file: `after: 10m` needs
+    `keep_firing_for` raised to 10m to load. Restored FIRING, no heartbeat,
+    ticks every 15 s for an hour: nothing is sent and the rule stays
+    FIRING. Falsified by not marking a rule restored FIRING at the
+    replay's end (`Alerter._reconcile`): a second ALARM at 10 minutes."""
+    rules = build_rules(
+        RulesFile.parse(
+            {
+                "rules": [
+                    {
+                        "name": "Silent",
+                        "kind": "stale",
+                        "stream": STREAM,
+                        "after": "10m",
+                        "keep_firing_for": "10m",
+                        "match": {
+                            "name": names.HEARTBEAT,
+                            "service": names.PUBLISHER,
+                        },
+                    }
+                ]
+            }
+        ),
+        SETTINGS,
+    )
+    p = Restarted(rules[0])
+    p.replay(firing=True)
+    now = T0
+    while now <= T0 + 3600:
+        await p.alerter.tick(now)
+        assert p.alerter.firing("Silent")
+        now += 15
+
+    assert p.subjects() == []

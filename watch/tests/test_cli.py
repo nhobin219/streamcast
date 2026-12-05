@@ -170,3 +170,50 @@ def test_publish_refuses_outside_a_pod(tmp_path, capsys, monkeypatch):
     assert cli.main([*argv, "--stream", "a/SENTINEL"]) == 2
     err = capsys.readouterr().err
     assert "--stream is not a stream name" in err and "SENTINEL" not in err
+
+
+@pytest.mark.parametrize(
+    "port", ["REFUSED_VALUE_SENTINEL", "65536", "-1", "8080SENTINEL", "1e3", " 80"]
+)
+@pytest.mark.parametrize("command", ["alert", "publish"])
+def test_a_refused_health_port_is_not_echoed(command, port, capsys):
+    """The review's reproduction (finding 5), through the real `main`:
+    `--health-port` is refused with a fixed sentence naming the option
+    and its range, never the value. Falsified by `type=int` (argparse's
+    `invalid int value: '...'`), and by dropping the range check (65536
+    and -1 are accepted)."""
+    argv = {
+        "alert": ["alert", "--rules", "r", "--broker", "ws://h:1"],
+        "publish": ["publish", "--targets", "t", "--broker", "ws://h:1"],
+    }[command]
+    if command == "publish":
+        argv += ["--stream", "m"]
+
+    with pytest.raises(SystemExit) as exited:
+        cli.main([*argv, "--health-port", port])
+
+    err = capsys.readouterr().err
+    assert exited.value.code == 2
+    assert "argument --health-port: is not a port, 0 to 65535" in err
+    assert port.strip() not in err
+
+
+def test_a_health_port_in_range_is_taken():
+    args = cli.parser({}).parse_args(
+        ["alert", "--rules", "r", "--broker", "ws://h:1", "--health-port", "0"]
+    )
+    assert args.health_port == 0
+    args = cli.parser({}).parse_args(
+        [
+            "publish",
+            "--targets",
+            "t",
+            "--broker",
+            "ws://h:1",
+            "--stream",
+            "m",
+            "--health-port",
+            "65535",
+        ]
+    )
+    assert args.health_port == 65535

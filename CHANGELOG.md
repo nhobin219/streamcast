@@ -75,7 +75,7 @@ there was nothing to have changed from. Everything above it is ordinary.
   as a silent watch. Its targets file is checked whole at start against Kubernetes'
   name and label grammar. `KubeApi` reads the API with the mounted token, re-read per
   request, and the mounted CA, which it requires; it only ever sends `GET`, and its
-  Role needs `get`/`list` on `pods` and `list` on `endpointslices`, nothing else.
+  Role needs `list` on `pods` and `list` on `endpointslices`, nothing else.
   Nothing is buffered while the broker is away, a drop is logged once by its kind, and
   each iteration is cut at 45 s.
 - **The AWS seam, `streamcast_watch.aws`, behind the `aws` extra and the only module
@@ -84,24 +84,39 @@ there was nothing to have changed from. Everything above it is ordinary.
   `Watch/Alerter` `Alive = 1` with `Alerter = sortie`, needing
   `cloudwatch:PutMetricData`). A failure leaves the seam as the error's class and HTTP
   status, never AWS's message, and no log line holds the topic's ARN. The alerter now
-  beats only after an evaluation in which every rule was evaluated.
+  beats only after an evaluation in which every rule was evaluated, and not while any
+  rule has been UNKNOWN for `unknown_after` evaluations or more (the count that sends
+  `[UNKNOWN]`), so a rule that stays blind stops the outside watchdog's beat; it
+  resumes when every rule is definite again. A `stale` rule reading a broker outage
+  is definite and keeps the beat.
 - **A restart does not notify twice.** After an ALARM or OK is delivered the alerter
   publishes `watch.alert.announced` (1 or 0, per rule) to the rule's stream, and again
-  every minute; on start its rules wait for the replay (at most `restore_within`, 60 s)
-  and every rule announced FIRING starts FIRING, so it sends no second ALARM and does
-  send the OK once the rule clears. A rule may not be named `(watch.alert.announced)`.
+  every minute. A stream is restored only when its replay ends: every rule announced
+  FIRING becomes FIRING, so it sends no second ALARM and does send the OK once the rule
+  clears. Past `restore_within` (60 s) without the replay's end its rules are evaluated
+  in fallback, which publishes nothing; a late replay is reconciled when it ends (an
+  undelivered ALARM it repeats is withdrawn; one already delivered is the at-least-once
+  duplicate), so a recovery notice is never lost and no 0 covers an unread 1. One
+  alerter per stream at a time is a prerequisite. A rule may not be named
+  `(watch.alert.announced)`.
+- **A `stale` rule restored FIRING stays firing through an unchanged outage.** Its OK
+  runs the clear timer only once a row taken after the alerter's start arrives, and a
+  `stale` rule whose `keep_firing_for` is shorter than its `after` is refused at load,
+  naming the rule and both fields; one with `after` above 5m sets `keep_firing_for`.
 - **`streamcast-watch notify-test`** sends one `[TEST]` notice through the configured
   notifier. `--notifier`, `--topic-arn` and `--liveness` default to
   `STREAMCAST_WATCH_NOTIFIER`, `STREAMCAST_WATCH_TOPIC_ARN` and
   `STREAMCAST_WATCH_LIVENESS`, and `alert` and `publish` serve `GET /healthz` on 8080.
 - **The watch's image, `docker/watch.Dockerfile`:** both commands, the `aws` extra and
-  no broker, user `10001:10001`, read-only root friendly. The container workflow builds
+  no broker, user `10001:10001`, read-only root friendly, its Python and uv images
+  pinned by multi-platform index digest. The container workflow builds
   and checks it on both architectures for every pull request; nothing publishes it.
 - **The watch refuses non-finite numbers at load.** A duration that overflows to
   infinity, one above a year, and a NaN, infinite or overflowing threshold are refused
   naming the field, where before they built and then crashed a notice or never
   breached; every `Settings` field is checked finite. An invalid `--notifier`,
-  `--liveness`, command or extra argument no longer echoes the value. The clock-fault
+  `--liveness`, `--health-port` (now checked 0 to 65535), command or extra argument no
+  longer echoes the value. The clock-fault
   documentation now says what the code does: a breach on held `min below` or
   `max above` rows still fires during a fault.
 

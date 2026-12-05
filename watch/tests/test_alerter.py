@@ -11,6 +11,7 @@ from typing import Any
 
 from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
+from streamcast_watch.announce import StreamAnnouncer
 from streamcast_watch.config import Settings
 from streamcast_watch.notify import LogNotifier, Notice, NotifyFailed
 from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold, Verdict
@@ -395,3 +396,88 @@ async def test_sustained_unknown_notifies_once_and_recovers():
     assert subjects(notifier) == ["[UNKNOWN] Down", "[EVALUABLE] Down"]
     assert all(sentinel not in n.body for n in notifier.sent)
     assert not a.firing("Down")
+
+
+class Unused:
+    """A sink these tests never reach: the announcer only publishes in its
+    own task, which they do not run."""
+
+    async def send(self, rows: object) -> None:
+        raise AssertionError("nothing is published here")
+
+
+def announced(rule: Rule, w: Window, notifier: Recording, beats: Beats) -> Alerter:
+    """An alerter with announcements, as `cli.alert` builds it."""
+    return Alerter(
+        [rule],
+        {"m": w},
+        {"m": View()},
+        notifier,
+        beats,
+        Settings(),
+        announcements=StreamAnnouncer([rule], {"m": Unused()}),
+    )
+
+
+async def test_sustained_unknown_stops_the_beat_until_it_ends():
+    """The review's reproduction (finding 1): a real `Threshold` (`max above
+    1`, 1 of 5 one-minute buckets) over a stream that delivers nothing,
+    announcements on and every notice delivered, ticked every 15 s from
+    60 s to 3660 s. It beats while the UNKNOWN run is shorter than
+    `unknown_after`, and not from the evaluation that sends [UNKNOWN] on:
+    5 beats, not 61. Rows return: the first definite verdict sends
+    [EVALUABLE] and the beat resumes at once. Falsified by beating after
+    any evaluation of every rule, whatever its verdict (61 beats)."""
+    settings = Settings()
+    rule = Threshold(
+        name="Hot",
+        stream="m",
+        match=Match(name="target"),
+        reduce="max",
+        op="above",
+        value=1.0,
+        period=MINUTE,
+        points=1,
+        of=5,
+    )
+    w = window(rule)
+    w.replayed = True
+    notifier = Recording()
+    beats = Beats()
+    a = announced(rule, w, notifier, beats)
+    now = T0 + 60
+    while now <= T0 + 3660:
+        await a.tick(now)
+        now += 15
+
+    blind = T0 + 60 + 15 * (settings.unknown_after - 1)
+    assert subjects(notifier) == ["[UNKNOWN] Hot"]
+    assert notifier.sent[0].at == blind
+    assert beats.at == [t for t in (T0 + 60 * k for k in range(1, 6)) if t < blind]
+
+    series = Series("target", None, ())
+    w.add(Point(now, now, series, 0), now)
+    await a.tick(now)
+    assert rule.holds(w, now).verdict is Verdict.OK
+    assert subjects(notifier) == ["[UNKNOWN] Hot", "[EVALUABLE] Hot"]
+    assert beats.at[-1] == now
+
+
+async def test_a_stale_only_alerter_beats_with_the_broker_gone():
+    """Stale reads a broker outage definitely, so it keeps the beat: a real
+    `Stale` with announcements, a replay that never ends and no row for an
+    hour. From `restore_within` on it beats every minute, through its
+    ALARM at `after`, to the end. Falsified by gating the beat on a
+    finished replay (no beat at all)."""
+    rule = stale()
+    w = window(rule)
+    notifier = Recording()
+    beats = Beats()
+    a = announced(rule, w, notifier, beats)
+    now = T0
+    while now <= T0 + 3600:
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier) == ["[ALARM] Silent"]
+    assert beats.at == [T0 + 60 * k for k in range(1, 61)]

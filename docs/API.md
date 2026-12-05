@@ -2687,12 +2687,18 @@ streamcast-watch spec --stream NAME
 
 `--notifier`, `--topic-arn` and `--liveness` default to `STREAMCAST_WATCH_NOTIFIER`,
 `STREAMCAST_WATCH_TOPIC_ARN` and `STREAMCAST_WATCH_LIVENESS`. `alert` and `publish`
-serve `GET /healthz` on `--health-port` (0 for none). No argument error repeats the
-refused value.
+serve `GET /healthz` on `--health-port` (0 for none, at most 65535). No argument
+error repeats the refused value, `--health-port`'s included.
 
 `alert` checks the whole rules file and builds its rules before it connects. A file it
-cannot build, a threshold whose ring needs more than `max_buckets` included, exits
-with status 2 and names the rule and the field. It then follows `<broker>/<stream>`
+cannot build, a threshold whose ring needs more than `max_buckets` and a stale rule
+whose `keep_firing_for` is shorter than its `after` included, exits with status 2 and
+names the rule and the field, never the value.
+
+**One alerter per stream at a time is a prerequisite**: run `alert` as one replica,
+replaced with `strategy: Recreate`. Nothing coordinates two alerters on a stream; each
+would restore before the other announced, both would notify, and each would publish
+its own announced state over the other's. It then follows `<broker>/<stream>`
 for each stream the rules name and evaluates every 15 seconds until SIGTERM. `spec`
 prints `{"NAME": {"name": "NAME", "schema": ...}}` with
 `streamcast_watch.otel.METRICS_SCHEMA`, the OTel metrics schema's one home, which
@@ -2750,15 +2756,22 @@ streamcast_watch.Watched(rule, match, evidence)
   stepping back); a row that fails is not reduced, and no bucket of the rules it
   reaches is complete for one ring span: they read OK on nothing, and BREACH only
   where held rows already breach a subset-safe reduction (`min below`, `max above`). A row without `streamcast_ts` is dropped. `live` says
-  whether the follower is past its replay, for `describe` only. Nothing is written to
-  disk.
+  whether the follower is past its replay, for `describe` only; `replayed` says a
+  replay has ended since the window started, and stays set through later drops.
+  Nothing is written to disk.
 - **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
   service, attribute equalities), `says`, `keep_firing_for`, `evidence(settings)`,
   and `holds(window, now) -> Finding`, whose `verdict` is a **`Verdict`**: `BREACH`,
-  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN. A subclass registered with
-  `@register("kind")` is a `kind:` in rules files. **`Stale`** is BREACH when no
-  matching row was taken within `after`, measured from the window's start until one
-  arrives, else OK; never UNKNOWN. **`Threshold`** reads two windows of `of` buckets,
+  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN, and `clears`, false for an OK that
+  may not run a FIRING rule's clear timer. A subclass registered with
+  `@register("kind")` is a `kind:` in rules files; its classmethod `check(options,
+  keep_firing_for)` refuses, at load, options that do not fit the clear delay.
+  **`Stale`** is BREACH when no matching row was taken within `after`, measured from
+  the window's start until one arrives, else OK; never UNKNOWN. Its OK `clears` only
+  once a row taken after the window's start has arrived, so a rule restored FIRING
+  stays firing through an unchanged outage; and its `keep_firing_for` must be at least
+  its `after`, since an OK holds for `after` past the newest row whether or not another
+  arrives. **`Threshold`** reads two windows of `of` buckets,
   one ending with the bucket holding `now` and one ending at the last full bucket
   before `min(now, high)`. It is BREACH when either has `points` breach buckets (a
   bucket breaches on held rows for `min below` and `max above`, and otherwise only
@@ -2774,14 +2787,25 @@ streamcast_watch.Watched(rule, match, evidence)
   `unknown_after` UNKNOWN evaluations in a row it sends one `[UNKNOWN]`, and the next
   BREACH or OK one `[EVALUABLE]`. At most four notices per rule wait. It
   delivers pending notices in order and beats liveness at most every `beat_every`,
-  and not while a notice has waited longer than `overdue`. `run()` ticks every
+  and only after a tick in which every rule was evaluated: not while a rule has been
+  UNKNOWN for `unknown_after` evaluations in a row or more (the count that sends
+  `[UNKNOWN]`; the beat resumes once every rule is definite again), and not while a
+  notice has waited longer than `overdue`. It never reads the broker's connection, so
+  a `Stale` rule reading an outage as BREACH keeps the beat. `run()` ticks every
   `evaluate_every`.
-- **`Alerter(announcements=)`** (a `StreamAnnouncer`) holds each stream's rules until
-  its follower has replayed once, or `restore_within` has passed, then starts every
-  rule the stream last announced FIRING as FIRING; it hands each delivered ALARM and
-  OK to the announcer, which publishes `watch.alert.announced` (1 or 0, attribute
-  `watch.rule`) after the delivery and every `announce_every`. A tick in which a rule
-  waited sends no liveness beat.
+- **`Alerter(announcements=)`** (a `StreamAnnouncer`) restores a stream once its
+  window's replay has ended (`Window.replayed`), and only then: each rule the stream
+  last announced FIRING, and not announced since by this process, becomes FIRING, and
+  an ALARM this process queued for it and has not delivered is withdrawn.
+  `restored(stream)` says whether that has happened. If the replay has not ended
+  `restore_within` after the start, the stream's rules are evaluated anyway, in
+  fallback, which is not a restore: the announcer holds what is delivered and
+  publishes nothing until the replay ends, however late, and then reconciles. An
+  ALARM delivered in fallback may repeat an earlier process's: that is the
+  at-least-once case. It hands each delivered ALARM and OK to the announcer, which
+  publishes `watch.alert.announced` (1 or 0, attribute `watch.rule`) for a restored
+  stream after the delivery and every `announce_every`. A tick in which a rule waited
+  sends no liveness beat.
 - **`Notifier`**: `async send(notice: Notice) -> None`, raising `NotifyFailed`,
   whose message names a status and never a body. `LogNotifier` logs;
   **`aws.SnsNotifier`** publishes to an SNS topic, raising `NotifyFailed` with the

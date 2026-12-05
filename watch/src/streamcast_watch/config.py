@@ -9,7 +9,8 @@
 
 **Everything a rules file can get wrong is refused at load**, naming the rule
 and the field, and never repeating a value it refused: an unknown `kind`, a duplicate name, `points` above `of` or
-below 1, a duration that is not above zero, a key no kind reads, a metric
+below 1, a duration that is not above zero, a `stale` rule whose
+`keep_firing_for` is shorter than its `after` (`Rule.check`), a key no kind reads, a metric
 name that is not one by OpenTelemetry's instrument name syntax
 (`otel.METRIC_NAME`), and (in `build_rules`) a threshold whose ring needs
 more than `max_buckets` buckets. A refused value is the file's own and can be of any
@@ -111,10 +112,12 @@ class Settings:
     """A notice pending longer than this stops the liveness beat."""
 
     restore_within: float = 60.0
-    """Seconds a stream's rules wait for its replay to restore what was
-    announced before they are evaluated anyway (`Alerter`): a broker that
-    cannot be reached delays the first evaluation by this much, and no
-    `Stale` rule can read stale sooner than its `after` from the start."""
+    """Seconds a stream's rules wait for its replay to end before they are
+    evaluated anyway, in fallback (`Alerter`): a broker that cannot be
+    reached delays the first evaluation by this much, and no `Stale` rule
+    can read stale sooner than its `after` from the start. The timeout is
+    not a restore: nothing is published, and the replayed state is
+    reconciled whenever the replay ends."""
 
     announce_every: float = 60.0
     """Seconds between publications of every rule's announced state
@@ -284,16 +287,22 @@ def _rule(raw: object) -> RuleDefinition:
         )
 
     keep = raw.get("keep_firing_for")
+    stream = _text(raw, "stream") or ""
+    match = _match(raw.get("match"))
+    says = _text(raw, "says", required=False) or ""
+    keep_firing_for = (
+        KEEP_FIRING_FOR if keep is None else duration(keep, "keep_firing_for")
+    )
+    options = cls.options(raw)
+    cls.check(options, keep_firing_for)
     return RuleDefinition(
         name=name or "",
         kind=kind,
-        stream=_text(raw, "stream") or "",
-        match=_match(raw.get("match")),
-        says=_text(raw, "says", required=False) or "",
-        keep_firing_for=KEEP_FIRING_FOR
-        if keep is None
-        else duration(keep, "keep_firing_for"),
-        options=tuple(sorted(cls.options(raw).items())),
+        stream=stream,
+        match=match,
+        says=says,
+        keep_firing_for=keep_firing_for,
+        options=tuple(sorted(options.items())),
     )
 
 

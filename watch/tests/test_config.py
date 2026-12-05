@@ -339,3 +339,39 @@ def test_settings_refuse_non_finite_numbers(field, value):
     first. Falsified by removing that loop: NaN settings built."""
     with pytest.raises(ValueError, match=f"^{field} must be a finite number$"):
         Settings(**{field: value})
+
+
+STALE = """
+rules:
+  - {name: Silent, kind: stale, stream: m, after: AFTER, KEEP
+     match: {name: watch.heartbeat}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("after", "keep"),
+    [("3m", "keep_firing_for: 30s,"), ("10m", "")],
+    ids=["shorter", "default"],
+)
+def test_refuses_a_stale_rule_that_clears_sooner_than_it_fires(tmp_path, after, keep):
+    """A `Stale` rule reads OK for `after` past its newest row whether or
+    not another arrives, so a `keep_firing_for` shorter than `after` lets
+    an outage that never ended send OK. Refused at load, naming the rule
+    and both fields and neither value; the default clear delay (5m) is
+    refused under an `after` of 10m. Falsified by removing the check."""
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, STALE.replace("AFTER", after).replace("KEEP", keep))
+
+    message = str(refused.value)
+    assert "rule 'Silent'" in message
+    assert "field 'keep_firing_for'" in message
+    assert "'after'" in message
+    assert after not in message and "30s" not in message and "5m" not in message
+
+
+def test_a_stale_rule_that_clears_no_sooner_than_it_fires_loads(tmp_path):
+    for keep in ("keep_firing_for: 10m,", "keep_firing_for: 1h,"):
+        rules = load(tmp_path, STALE.replace("AFTER", "10m").replace("KEEP", keep))
+        assert rules.rules[0].name == "Silent"
+
+    assert load(tmp_path, STALE.replace("AFTER", "5m").replace("KEEP", ""))

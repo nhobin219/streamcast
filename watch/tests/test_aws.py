@@ -174,8 +174,9 @@ async def test_liveness_stops_when_a_notice_is_overdue(caplog):
 async def test_liveness_independent_of_broker():
     """No broker answers: the follower cannot connect, nothing is replayed,
     and still, once `restore_within` has passed, every evaluation of every
-    rule is followed by a beat a minute. Falsified by beating only while a
-    follower is connected."""
+    rule is followed by a beat a minute, in fallback: the stream is never
+    marked restored, since its replay never ended. Falsified by beating
+    only while a follower is connected."""
     cloudwatch = client("cloudwatch")
     settings = Settings(backoff_min=0.01, backoff_max=0.02)
     rule = switch(Verdict.OK)
@@ -206,7 +207,7 @@ async def test_liveness_independent_of_broker():
                 stub.assert_no_pending_responses()
 
         assert not follower.connected
-        assert alerter.restored("m")
+        assert not alerter.restored("m")
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

@@ -90,6 +90,8 @@ async def test_replay_bounded_by_replay_rows(broker, tmp_path):
 
 
 async def test_resume_after_drop_no_gap_no_duplicate(broker, tmp_path):
+    """Also: `Window.replayed` is set at the replay's end and stays set
+    through the drop. Falsified by clearing it with `live` on a drop."""
     stream = await broker.start(tmp_path)
     await stream.send_many([heartbeat(n) for n in range(1, 6)])
 
@@ -103,8 +105,12 @@ async def test_resume_after_drop_no_gap_no_duplicate(broker, tmp_path):
         await until(lambda: len(w.values) >= 6)
         assert f.resume_at == 7
 
+        assert w.replayed
         await broker.stop()
         await until(lambda: not f.connected)
+        # The replay ended once; a drop does not undo that (`Alerter` reads it).
+        assert not f.live
+        assert w.replayed
         # Published while the follower cannot see the broker.
         offline = open_stream(tmp_path)
         await offline.send_many([heartbeat(n) for n in range(7, 11)])
