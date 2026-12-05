@@ -733,30 +733,32 @@ a mounted app's object does — so it would be answering for something it cannot
 
 - `retention` maps each readable stream in the external `clean-published` plan
   to `{ok_at, age_s, error}`. `ok_at` is the wall-clock time of the last completed
-  retention invocation, including a no-op, or null. `age_s` is the server's current
-  wall clock minus the later of that success and the stream's `started_ts`; without
-  a success it counts from open. `error` is a failure kind (for example `Conflict`,
-  `RuntimeError`, or `not_opened`), never exception text. Failure keeps the last
-  success. Missing or corrupt status counts from open. The role's status file keeps
-  successes across container restarts within the pod, including while waiting for a
-  serving plan, with at most one entry per plan stream. A replacement pod starts
-  without that file. In-process maintenance reports `retention: null`.
+  retention invocation, including a no-op, or null; it is information for humans
+  only. `age_s` uses Linux `CLOCK_BOOTTIME` (including suspend), from the later
+  of success and stream open, and never goes negative. Wall-clock steps do not
+  change it. A success is usable only when its persisted kernel boot id matches
+  the current readable `/proc/sys/kernel/random/boot_id`. A different or unreadable
+  boot id, an old record without boot information, or missing/corrupt status means
+  unknown age: as with no completed pass yet, age grows from this process's stream
+  open. `ok_at` can still show the historical success. On platforms without
+  `CLOCK_BOOTTIME`, the fallback is `time.monotonic()`; it may exclude suspend,
+  and without a readable kernel boot id persisted ages remain unknown.
+  `error` is an exception class name (for example `Conflict`, `RuntimeError`, or
+  `NotOpened`), never exception text. Failure keeps the last success.
+  The status file is `/run/streamcast/status/clean-published.<group>.json` by
+  default. The chart mounts the same 16 MiB memory-backed `emptyDir` at that run
+  directory in the broker and sidecars, preserving it across container restarts
+  within a pod; pod replacement removes it. Containers share the node kernel,
+  so the boot clock and kernel identity remain comparable across those restarts.
+  Records are bounded to one per plan stream. In-process maintenance reports
+  `retention: null`.
 - `filesystems` maps each storage profile to `{used_bytes, available_bytes,
   capacity_bytes}`. One `statvfs` sample per profile runs in a thread per request.
   Used bytes are `(f_blocks - f_bfree) * f_frsize`, available bytes are
   `f_bavail * f_frsize`, and capacity is `f_blocks * f_frsize`. Compute utilization
   as `used_bytes / (used_bytes + available_bytes)` to exclude root-reserved blocks,
-  as `df` does. A failed sample omits that profile and logs its errno once for that
-  request; the endpoint still succeeds.
-
-The signal implementations are role independent: `_filesystems.FilesystemUsage(path,
-statvfs)` reads a single configured path, and `_passes.Pass` records `Completed()`
-(including a no-op) or `Failed.from_exception(exc)` with an injected timestamp.
-A role owns and bounds its records by configured job names, encodes them in its
-status file, and restores them with msgspec. Retention is the first consumer.
-`filesystems` already permits another volume as a sibling profile; another job
-can publish a sibling of `retention` using the same `{ok_at, age_s, error}` entries.
-Thresholds belong to deployment rules, so neither signal encodes an alert policy.
+  as `df` does. A failed sample omits that profile and logs its errno once until
+  the profile recovers; the endpoint still succeeds.
 
 `BrokerConfig(stats=True)` serves `/stats` on the same listener; a string
 selects another absolute path and False disables it. `stats.read` grants filter

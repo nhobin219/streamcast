@@ -214,6 +214,7 @@ class External:
         stats: dict[str, Stats],
         *,
         now: float,
+        started_at: dict[str, float],
         statuses: dict[str, _plan.Status | None] | None = None,
     ) -> dict[str, dict]:
         result = {}
@@ -225,6 +226,7 @@ class External:
                         self.read_status(name) if statuses is None else statuses[name],
                         stats,
                         now,
+                        started_at,
                     )
                 )
 

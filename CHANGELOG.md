@@ -11,17 +11,15 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Added
 
-- Filesystem readings and persisted completed-pass records are reusable classes,
-  composed by the broker with configured paths and by retention with stream keys.
-  The `/stats` and status-file shapes stay the same.
-
 - `/stats` reports completed retention age for readable streams under external
   maintenance, preserving each last success in the role status file across sidecar
   restarts within the pod. No-op passes count; failures retain the last success and
-  expose only their kind. Missing or corrupt status counts age from stream open.
+  expose only their kind. Age uses the boot clock including suspend, so clock
+  corrections cannot hide stale retention. Unknown boot identity or missing/corrupt
+  status counts age from stream open.
 - `/stats` reports filesystem used, available and capacity bytes per storage profile,
   with one threaded `statvfs` per profile and `df` utilization semantics excluding
-  root-reserved blocks. A failed sample omits the profile and logs errno.
+  root-reserved blocks. A failed sample omits the profile and logs errno once until recovery.
   Measured in one session on this machine, eight durable streams, external roles,
   one profile, HTTPX ASGI transport, 50 warm-up requests then 500 sequential requests:
   median **0.579 → 1.595 ms**, p95 **0.620 → 2.340 ms**. These are local request

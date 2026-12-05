@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Literal
 
 import msgspec
+from streamcast_client._passes import Pass as Pass
 
-from streamcast._passes import Pass as Pass
 from streamcast._spec import NAME
 
 

@@ -77,10 +77,10 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 import litelink
 import msgspec
+from streamcast_client._passes import Completed as Completed
+from streamcast_client._passes import Failed as Failed
 
 from streamcast import _metadata, _plan, _replicate, _retention, _spill
-from streamcast._passes import Completed as Completed
-from streamcast._passes import Failed as Failed
 from streamcast._process import popen
 
 if TYPE_CHECKING:
@@ -334,6 +334,10 @@ def _flush_slot(role: str, flush_every: float) -> int:
     return math.floor((time.time() - lag) / flush_every)
 
 
+class NotOpened(Exception):
+    """Retention cannot run before its live log is opened."""
+
+
 def retain(
     streams: Sequence[tuple[Path, str]],
     logs: dict[str, litelink.WriteHandle],
@@ -361,7 +365,7 @@ def retain(
                 else logs.get(str(home / metadata.live_log.name))
                 or logs.get(metadata.live_log.name)
             )
-            outcome: Completed | Failed = Failed("not_opened")
+            outcome: Completed | Failed = Failed(NotOpened())
             if live is not None:
                 _retention.run(home, name, live, duckdb=duckdb)
                 outcome = Completed()

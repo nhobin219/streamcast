@@ -1282,4 +1282,6 @@ def test_an_unopened_stream_is_not_completed(monkeypatch, tmp_path, metadata):
     _maintain.retain(
         [(tmp_path, "events")], {}, report=lambda *args: outcomes.append(args)
     )
-    assert outcomes == [(str(tmp_path / "events"), _maintain.Failed("not_opened"))]
+    assert outcomes == [
+        (str(tmp_path / "events"), _maintain.Failed(_maintain.NotOpened()))
+    ]

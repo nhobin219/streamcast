@@ -59,6 +59,7 @@ from streamcast_client._errors import (
     StreamRetired,
     Unavailable,
 )
+from streamcast_client._passes import boot_seconds
 from streamcast_client._protocol import (
     EARLIEST,
     KINDS,
@@ -184,6 +185,7 @@ class StreamHandle:
         "_stamped",
         "_started",
         "_started_ts",
+        "_started_boot_s",
         "_subscribers",
         "_subscriber_yield_every",
         "_validate",
@@ -431,6 +433,7 @@ class StreamHandle:
         # building a collaborator, so this stays out of the factory.
         self._started = time.monotonic()
         self._started_ts = time.time()
+        self._started_boot_s = boot_seconds()
         # None until the first send, and it MEANS "not in this process" — the
         # log may hold millions of rows from before the last restart. That is
         # exactly why `uptime_s` is published beside it: a large `end_offset`

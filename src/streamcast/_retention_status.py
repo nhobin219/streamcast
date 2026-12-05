@@ -12,6 +12,7 @@ def entries(
     status: Status | None,
     stats: Mapping[str, Stats],
     now: float,
+    started_at: Mapping[str, float],
 ) -> dict[str, dict]:
     result = {}
     for home, name in streams:
@@ -23,6 +24,6 @@ def entries(
             if status is None
             else status.last_retain.get(str(Path(home) / name), Pass())
         )
-        result[name] = record.entry(now=now, started_at=stats[name].started_ts)
+        result[name] = record.entry(now=now, started_at=started_at[name])
 
     return result

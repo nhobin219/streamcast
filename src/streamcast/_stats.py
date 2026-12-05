@@ -135,7 +135,7 @@ def payload(
 
     `served_at` is here so a caller can measure its own skew against this
     server rather than assume the two clocks agree — send ages use the
-    monotonic clock, while retention ages compare this pod's wall clocks.
+    monotonic clock, while retention ages use the kernel boot clock.
     """
     return json.encode(
         {

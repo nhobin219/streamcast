@@ -7,13 +7,14 @@ import base64
 import contextlib
 import json
 import os
-import time
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
 from fastapi import FastAPI, Request, WebSocket
 from starlette.responses import JSONResponse, Response
+from streamcast_client import _filesystems
 from streamcast_client._errors import Close, NotReplayable, ProtocolError
+from streamcast_client._passes import boot_seconds
 from streamcast_client._protocol import (
     ACCEPTED,
     VERSION,
@@ -25,7 +26,7 @@ from streamcast_client._protocol import CONTROL as CONTROL_SUBPROTOCOL
 from streamcast_client._tasks import join
 from websockets.exceptions import ConnectionClosed
 
-from streamcast import _filesystems, _stats
+from streamcast import _stats
 from streamcast._asgi import _Peer, _relative
 from streamcast._broker.model import (
     CONTROL,
@@ -387,6 +388,11 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
     async def migration(name: str, request: Request):
         return await mutation(name, request, "migration")
 
+    filesystem_readers = {
+        name: _filesystems.FilesystemUsage(storage.root, lambda path: os.statvfs(path))
+        for name, storage in config.storage_profiles.items()
+    }
+
     @app.get(_stats.STATS_PATH if isinstance(config.stats, bool) else config.stats)
     async def stats(request: Request):
         if config.stats is False:
@@ -410,7 +416,8 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
             }
             retention = owner.external.retention(
                 {stream.name: stream.stats for stream in streams},
-                now=time.time(),
+                now=boot_seconds(),
+                started_at={stream.name: stream._started_boot_s for stream in streams},
                 statuses=statuses,
             )
             children = owner.external.status(statuses=statuses)
@@ -419,8 +426,7 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
 
         filesystems = await asyncio.to_thread(
             _filesystems.sample,
-            {name: storage.root for name, storage in config.storage_profiles.items()},
-            statvfs=os.statvfs,
+            filesystem_readers,
         )
         return Response(
             _stats.payload(

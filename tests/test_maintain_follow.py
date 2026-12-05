@@ -598,10 +598,10 @@ def test_retention_outcome_reaches_the_status_file(run_dir, monkeypatch):
     follow.report()
     saved = status(run_dir, "clean-published").last_retain["/data/events"]
     assert saved.ok_at is not None and saved.error is None
-    follow.retained("/data/events", _maintain.Failed("Conflict"))
+    follow.retained("/data/events", _maintain.Failed(RuntimeError("secret")))
     follow.report()
     assert status(run_dir, "clean-published").last_retain["/data/events"] == _plan.Pass(
-        saved.ok_at, "Conflict"
+        saved.ok_at, "RuntimeError", saved.boot_s, saved.kernel_boot_id
     )
 
 
@@ -612,8 +612,8 @@ def seed_retention(run_dir):
         "default",
         _plan.Status(
             last_retain={
-                "/data/events": _plan.Pass(10),
-                "/data/removed": _plan.Pass(20),
+                "/data/events": _plan.Pass(10, None, 1000, "kernel-boot"),
+                "/data/removed": _plan.Pass(20, None, 2000, "kernel-boot"),
             }
         ),
     )
@@ -631,7 +631,7 @@ def test_a_restarted_role_keeps_the_last_retention_success(run_dir, monkeypatch)
     def run(args, follow):
         follow.report()
         assert status(run_dir, "clean-published").last_retain == {
-            "/data/events": _plan.Pass(10)
+            "/data/events": _plan.Pass(10, None, 1000, "kernel-boot")
         }
 
     monkeypatch.setattr(_maintain, "_run", run)
@@ -649,7 +649,11 @@ def test_the_waiting_loop_does_not_erase_the_seed(run_dir, monkeypatch, removed_
     )
 
     def waiting(seconds):
-        expected = {} if removed_group else {"/data/events": _plan.Pass(10)}
+        expected = (
+            {}
+            if removed_group
+            else {"/data/events": _plan.Pass(10, None, 1000, "kernel-boot")}
+        )
         assert status(run_dir, "clean-published").last_retain == expected
         terminate()
 
