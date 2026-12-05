@@ -2749,7 +2749,8 @@ streamcast_watch.Watched(rule, match, evidence)
   `match` takes it: **`Newest`**, one number (`stale`: the newest matching
   `min(streamcast_ts, receipt)`), or **`Buckets`** (`threshold`: per series, a ring of
   `period`-aligned buckets of `min`, `max` and `last` by `time_unix_nano`, at most
-  `max_series` series, pruned by bucket index). Its **`Coverage`** is four numbers:
+  `max_series` series, pruned by bucket index, plus the newest accepted matching
+  stamp in this epoch for warm-up progress). Its **`Coverage`** is four numbers:
   `epoch`, `low`, `max_at` and `high = max_at − 2·max_skew`; every row observed after
   `low` and before `high` has been delivered. `add` checks every row against
   `max_skew` three ways (publisher against broker, broker ahead of receipt, broker
@@ -2762,7 +2763,8 @@ streamcast_watch.Watched(rule, match, evidence)
 - **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
   service, attribute equalities), `says`, `keep_firing_for`, `evidence(settings)`,
   and `holds(window, now) -> Finding`, whose `verdict` is a **`Verdict`**: `BREACH`,
-  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN, and `clears`, false for an OK that
+  `OK` or `UNKNOWN`, with `reasons` and a bounded-progress `warmup` flag for
+  UNKNOWN, and `clears`, false for an OK that
   may not run a FIRING rule's clear timer. A subclass registered with
   `@register("kind")` is a `kind:` in rules files; its classmethod `check(options,
   keep_firing_for)` refuses, at load, options that do not fit the clear delay.
@@ -2788,11 +2790,15 @@ streamcast_watch.Watched(rule, match, evidence)
   BREACH or OK one `[EVALUABLE]`. At most four notices per rule wait. It
   delivers pending notices in order and beats liveness at most every `beat_every`,
   and only after a tick in which every rule was evaluated: not while a rule has been
-  UNKNOWN for `unknown_after` evaluations in a row or more (the count that sends
-  `[UNKNOWN]`; the beat resumes once every rule is definite again), and not while a
+  blind for `unknown_after` evaluations in a row or more, and not while a
   notice has waited longer than `overdue`. It never reads the broker's connection, so
   a `Stale` rule reading an outage as BREACH keeps the beat. `run()` ticks every
-  `evaluate_every`.
+  `evaluate_every`. Only UNKNOWN solely from the settled window or increase
+  baseline crossing the epoch coverage start, with the newest accepted matching
+  row within `max_lag`, is warm-up and exempt from blindness. That exemption ends
+  by coverage start + `period × of` + one `period` for `increase` + `max_lag`.
+  Every other UNKNOWN counts from its first evaluation. Notices count all UNKNOWN
+  evaluations as before; the beat resumes when no rule is sustained blind.
 - **`Alerter(announcements=)`** (a `StreamAnnouncer`) restores a stream once its
   window's replay has ended (`Window.replayed`), and only then: each rule the stream
   last announced FIRING, and not announced since by this process, becomes FIRING, and

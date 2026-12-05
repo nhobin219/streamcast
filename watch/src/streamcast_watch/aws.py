@@ -13,9 +13,11 @@ what to install.
   `Watch/Alerter` with dimension `Alerter = sortie`, at each beat
   (`cloudwatch:PutMetricData`). The alarm `WatchAlerterSilent` watches its
   `SampleCount`: the alerter beats only after an evaluation of every rule and
-  while no notice is overdue (`Alerter`), never from a timer of its own, so
-  the alarm says "not evaluating, or not delivering". It does not touch the
-  broker: a broker outage must not silence the watcher of the watcher.
+  while no rule has sustained inability to decide (bounded, advancing seed
+  warm-up excepted) and no notice is overdue (`Alerter`). It never beats
+  from a timer of its own, so the alarm says "not evaluating, blind, or not
+  delivering". Stale-only rules remain definite through a broker outage
+  and keep the beat.
 
 **Credentials are the default chain's**: in EKS, Pod Identity (boto3 1.34.41
 and later). Nothing here reads or holds a key.

@@ -156,6 +156,10 @@ class Finding:
     """For UNKNOWN, each cause that applies: the replay's seed, the series
     cap, a clock fault, or no row for longer than `max_lag`."""
 
+    warmup: bool = False
+    """UNKNOWN solely from the seed boundary, with fresh matching input and
+    within the rule-derived history bound. Only liveness exempts it."""
+
     clears: bool = True
     """For OK, whether it may run a FIRING rule's clear timer. False when the
     OK rests on nothing seen since this process started, only on the time
@@ -483,7 +487,39 @@ class Threshold(Rule):
             Verdict.UNKNOWN,
             self._detail(view, now, settled=settled is not None),
             self._reasons(view, evidence, cov, now),
+            warmup=self._warmup(evidence, cov, now),
         )
+
+    def _warmup(self, evidence: Buckets, cov: Coverage, now: float) -> bool:
+        """Exempt only a bounded seed boundary, never another missing fact.
+
+        Recount the settled window with just the lower coverage edge removed:
+        if it is still undecidable, the seed is not its only missing evidence.
+        """
+        history = self.period * (self.of + (self.reduce == "increase"))
+        if (
+            not math.isfinite(cov.low)
+            or now > cov.low + history + cov.max_lag
+            or evidence.newest is None
+            or now - evidence.newest > cov.max_lag
+            or not cov.settled(now)
+            or evidence.faulted(now)
+        ):
+            return False
+
+        last = math.floor(min(now, cov.high) / self.period) - 1
+        first = last - self.of + 1 - (self.reduce == "increase")
+        read = range(first, last + 1)
+        if any(not evidence.held(k) or k in evidence.marks for k in read):
+            return False
+
+        if first * self.period > cov.low:
+            return False
+
+        without_seed = self._count(
+            evidence, lambda k: (k + 1) * self.period <= cov.high, last
+        )
+        return not without_seed.unknown
 
     def _count(
         self, evidence: Buckets, complete: Callable[[int], bool], last: int

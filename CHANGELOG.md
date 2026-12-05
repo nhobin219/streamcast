@@ -9,6 +9,13 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## Unreleased
 
+### Fixed
+
+- The watch liveness beat exempts bounded seed warm-up only while matching input
+  advances within `max_lag`; sustained blindness still stops it, and UNKNOWN
+  notices retain their timing. Long-period restart rules can fill their history
+  after a re-seed without falsely paging the outside watchdog.
+
 ### Added
 
 - **`streamcast-watch`, a subscriber that alerts on stream rules** (`watch/`, a third

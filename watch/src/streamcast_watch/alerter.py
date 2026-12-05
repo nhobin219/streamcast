@@ -74,13 +74,16 @@ silence and both notify.
 
 **The liveness beat says rules are being evaluated, and can be.** It is sent
 from the evaluation loop, after an evaluation in which every rule was
-evaluated and no rule has been UNKNOWN for `unknown_after` evaluations in a
-row or more: the same count that sends [UNKNOWN]. A process that is alive
+evaluated and no rule has been blind for `unknown_after` evaluations in a
+row or more. Bounded seed warm-up with advancing matching input is exempt
+from blindness, while [UNKNOWN] and [EVALUABLE] notices keep their timing.
+A process that is alive
 but not evaluating (waiting for the replay or `restore_within`, or stuck)
 does not beat, and neither does one with a rule that has been blind that
 long, so the outside alarm says what [UNKNOWN] says even if no one reads
 it. The beat resumes at the first evaluation in which every rule is
-definite, or UNKNOWN for fewer evaluations than that. It does not read the
+definite, warming up, or blind for fewer evaluations than that. It does not
+read the
 broker's connection: a rule that is definite without the broker (`Stale`
 reading an outage as BREACH) keeps the beat, since the outage is what the
 alerter exists to report.
@@ -124,6 +127,9 @@ class _Status:
 
     unknown_run: int = 0
     """UNKNOWN verdicts in a row."""
+
+    blind_run: int = 0
+    """Consecutive UNKNOWN evaluations excluding bounded warm-up."""
 
     unknown_said: bool = False
     """Whether an [UNKNOWN] went out for the current run."""
@@ -207,10 +213,10 @@ class Alerter:
         return self._announcements is None or stream in self._restored
 
     def blind(self) -> bool:
-        """Whether a rule has been UNKNOWN for `unknown_after` evaluations in
-        a row or more, which withholds the beat."""
+        """Whether a rule has been blind for `unknown_after` evaluations in
+        a row or more, excluding bounded warm-up, which withholds the beat."""
         return any(
-            status.unknown_run >= self._settings.unknown_after
+            status.blind_run >= self._settings.unknown_after
             for status in self._status.values()
         )
 
@@ -303,6 +309,7 @@ class Alerter:
         if finding.verdict is Verdict.UNKNOWN:
             status.ok_since = None
             status.unknown_run += 1
+            status.blind_run = 0 if finding.warmup else status.blind_run + 1
             if (
                 status.unknown_run >= self._settings.unknown_after
                 and not status.unknown_said
@@ -313,6 +320,7 @@ class Alerter:
             return
 
         status.unknown_run = 0
+        status.blind_run = 0
         if status.unknown_said:
             status.unknown_said = False
             self._queue(rule, "EVALUABLE", finding, now)

@@ -19,7 +19,7 @@ from streamcast_watch.announce import StreamAnnouncer
 from streamcast_watch.config import RulesFile, Settings, build_rules, build_windows
 from streamcast_watch.follow import Follower
 from streamcast_watch.notify import Notice, NotifyFailed
-from streamcast_watch.rules import Finding, Match, Rule, Stale, Verdict
+from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold, Verdict
 from streamcast_watch.sink import StreamSink
 from streamcast_watch.window import Newest, Point, Series
 from watch_support import STREAM, until
@@ -476,3 +476,115 @@ async def test_an_accepted_stale_rule_sends_nothing_through_an_outage(tmp_path):
         now += 15
 
     assert p.subjects() == []
+
+
+def warming(
+    settings: Settings = SETTINGS, *, points: int = 2, replay_at: float = T0 - 30
+) -> Restarted:
+    rule = Threshold(
+        name="SortieBrokerRestarting",
+        stream=STREAM,
+        match=Match(name="k8s.container.restart.count"),
+        reduce="increase",
+        op="above",
+        value=0,
+        period=300,
+        points=points,
+        of=6,
+    )
+    process = Restarted(rule, settings=settings)
+    process.window.new_epoch(seeded=True)
+    process.replay(firing=False, at=replay_at)
+    return process
+
+
+def advance(process: Restarted, t: float) -> None:
+    series = Series(process.rule.match.name, None, ())
+    process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
+
+
+async def test_long_seeded_warmup_keeps_beating_and_notices():
+    process = warming(Settings())
+    for t in range(0, 2401, 15):
+        if t % 60 == 0:
+            advance(process, t)
+
+        await process.alerter.tick(T0 + t)
+
+    assert process.beats.at == [T0 + t for t in range(0, 2401, 60)]
+    assert process.subjects() == [
+        "[UNKNOWN] SortieBrokerRestarting",
+        "[EVALUABLE] SortieBrokerRestarting",
+    ]
+    assert [n.at - T0 for n in process.notices.sent] == [285, 2160]
+
+
+async def test_stalled_warmup_counts_blindness_from_max_lag():
+    settings = Settings(max_skew=0)
+    process = warming(settings)
+    for t in range(0, 1201, 15):
+        if t <= 120 and t % 60 == 0:
+            advance(process, t)
+
+        # Other matched traffic keeps stream coverage current after this input stalls.
+        series = Series(
+            names.ANNOUNCED, names.ALERTER, ((names.RULE, process.rule.name),)
+        )
+        process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
+        await process.alerter.tick(T0 + t)
+        blind_at = 120 + settings.max_lag + 15 * settings.unknown_after
+        assert process.alerter.blind() == (t >= blind_at)
+
+    assert process.beats.at[-1] == T0 + 660
+    assert process.subjects() == ["[UNKNOWN] SortieBrokerRestarting"]
+
+
+async def test_seed_unknown_past_history_bound_counts_as_blind():
+    settings = Settings(max_skew=0, max_lag=60, unknown_after=4)
+    process = warming(settings, points=1, replay_at=T0)
+    # This alignment leaves the increase baseline crossing low until t=2400.
+    # The derived bound is low + 7*300 + 60 = T0+2160.
+    for t in range(0, 2401, 15):
+        advance(process, t)
+        await process.alerter.tick(T0 + t)
+        if t == 2160:
+            assert process.rule.holds(process.window, T0 + t).warmup
+
+        if t == 2175:
+            finding = process.rule.holds(process.window, T0 + t)
+            assert finding.verdict is Verdict.UNKNOWN
+            assert not finding.warmup
+
+        if t == 2220:
+            assert process.alerter.blind()
+
+    assert process.beats.at[-1] == T0 + 2400
+    assert T0 + 2220 not in process.beats.at
+
+
+async def test_warmup_does_not_exempt_faults_caps_or_other_rules_input():
+    for cause in ("clock", "cap", "other"):
+        process = warming(Settings(max_series=1))
+        advance(process, 0)
+        series = Series(process.rule.match.name, None, (("pod", "second"),))
+        if cause == "clock":
+            process.window.add(Point(T0, T0 + 100, series, 0), T0)
+        elif cause == "cap":
+            process.window.add(Point(T0, T0, series, 0), T0)
+
+        for t in range(360, 661, 15):
+            if cause == "other":
+                # Announcements advance stream coverage but not this rule's input.
+                series = Series(
+                    names.ANNOUNCED, names.ALERTER, ((names.RULE, process.rule.name),)
+                )
+                process.window.add(Point(T0 + t, T0 + t, series, 0), T0 + t)
+            elif t % 60 == 0:
+                advance(process, t)
+
+            finding = process.rule.holds(process.window, T0 + t)
+            assert finding.verdict is Verdict.UNKNOWN
+            assert not finding.warmup, cause
+            await process.alerter.tick(T0 + t)
+
+        assert process.alerter.blind(), cause

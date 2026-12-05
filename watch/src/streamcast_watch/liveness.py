@@ -2,12 +2,14 @@
 
 The alerter cannot report its own death through its own notices, so it beats
 to something that alarms when the beats stop. It beats only while it is doing
-its job — its loop ran, and no notice has waited longer than
+its job — its loop evaluated every rule, no rule has sustained inability
+to decide (bounded, advancing seed warm-up excepted), and no notice has waited longer than
 `Settings.overdue` — so a refused notifier silences the beat too, and the
 outside alarm says so.
 
 The outside check must not depend on the broker: a broker outage is what the
-alerter exists to report, and must not silence the watcher of the watcher.
+alerter exists to report. Stale-only rules remain definite through it and
+keep the beat; sustained UNKNOWN from missing threshold input stops it.
 """
 
 from __future__ import annotations
