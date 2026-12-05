@@ -53,18 +53,21 @@ there was nothing to have changed from. Everything above it is ordinary.
   `Notifier` and `Liveness` seams have `LogNotifier` and `NoLiveness` only; the
   `aws` extra (`boto3>=1.34.41`) is declared for their AWS implementations, which come
   next. The CLI is `streamcast-watch alert --rules PATH --broker URI --notifier log`
-  and `spec --stream NAME`. It is not released yet: the Kubernetes publisher, the AWS seams and
-  the image come next, and the release follows them.
+  and `spec --stream NAME`. Its first publication is 0.33.0.
 - **The OTel metrics schema has one home**, `streamcast_watch.otel.METRICS_SCHEMA`,
   with the `AnyValue`, attribute, id and scope pieces it shares with the log and span
   schemas. `examples/otel/metrics.py` and `common.py` import it rather than keeping a
   copy; the schema is unchanged. The dev group installs `streamcast-watch` from the
   workspace, so a release's allowed `[tool.uv.sources]` now includes
-  `streamcast-watch = { workspace = true }` beside the client's. **A release still
-  carries exactly `streamcast` and `streamcast-client`:** `release.yml` builds each by
-  name and refuses a `dist/` holding anything else (uv's own `.gitignore` there is the
-  one file it expects and ignores, by name), so the watch is neither uploaded to
-  PyPI nor attached to the GitHub release until its own release wiring lands.
+  `streamcast-watch = { workspace = true }` beside the client's.
+- **Watch publication in 0.33.0:** the tag builds and publishes all three distributions
+  with matching versions and exact client pins, through the existing `pypi` approval
+  and trusted publishing. Client uploads precede both dependents. The release also
+  publishes `ghcr.io/nhobin219/streamcast-watch` from `docker/watch.Dockerfile`, with
+  native amd64 and arm64 builds joined by digest, like the broker. The watch manifest
+  digest is printed in `Merge release digests` in the versioned watch image job for
+  downstream digest pins. Remove the unused `Alerter.overdue()` copy of the pending-age
+  rule; the beat boundary test also checks names imported with `from … import …`.
 - **`streamcast-watch publish`, the Kubernetes publisher.** From inside a pod, every
   minute, it lists each target's pods by label and its Services' EndpointSlices and
   publishes one batch of OTel metric rows to a metrics stream:

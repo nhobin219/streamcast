@@ -43,7 +43,7 @@ uv sync --reinstall-package litelink
 ```
 
 A release allows only `streamcast-client = { workspace = true }` in the root's
-`[tool.uv.sources]`, to build both distributions together. Remove temporary sources
+`[tool.uv.sources]`, to build the distributions together. Remove temporary sources
 and extra build variables and raise the floor once the litelink release is on PyPI;
 the client project carries no source overrides. The root's
 `streamcast-watch = { workspace = true }` is allowed beside it: the dev group installs

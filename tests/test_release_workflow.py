@@ -66,21 +66,30 @@ def _run(tmp_path, job, name, responses, tag="v0.30.0"):
 
 
 @pytest.mark.parametrize(
-    ("root", "client", "pin", "success"),
+    ("root", "client", "watch", "pin", "watch_pin", "success"),
     [
-        ("0.31.0", "0.31.0", "==0.31.0", True),
-        ("0.30.3", "0.31.0", "==0.31.0", False),
-        ("0.31.0", "0.30.3", "==0.31.0", False),
-        ("0.31.0", "0.31.0", "==0.30.3", False),
-        ("0.31.0", "0.31.0", ">=0.31.0", False),
+        ("0.33.0", "0.33.0", "0.33.0", "==0.33.0", "==0.33.0", True),
+        ("0.32.0", "0.33.0", "0.33.0", "==0.33.0", "==0.33.0", False),
+        ("0.33.0", "0.32.0", "0.33.0", "==0.33.0", "==0.33.0", False),
+        ("0.33.0", "0.33.0", "0.32.0", "==0.33.0", "==0.33.0", False),
+        ("0.33.0", "0.33.0", "0.33.0", "==0.32.0", "==0.33.0", False),
+        ("0.33.0", "0.33.0", "0.33.0", ">=0.33.0", "==0.33.0", False),
+        ("0.33.0", "0.33.0", "0.33.0", "==0.33.0", "==0.32.0", False),
+        ("0.33.0", "0.33.0", "0.33.0", "==0.33.0", ">=0.33.0", False),
     ],
 )
-def test_both_versions_must_match_the_tag(tmp_path, root, client, pin, success):
-    name = "Tag matches both packaged versions and the client pin"
+def test_every_version_and_pin_must_match_the_tag(
+    tmp_path, root, client, watch, pin, watch_pin, success
+):
+    name = "Tag matches every packaged version and client pin"
     steps = _workflow()["jobs"]["build"]["steps"]
     assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
     (tmp_path / "pyproject.toml").write_text(
         f'[project]\ndependencies = ["streamcast-client{pin}"]\n'
+    )
+    (tmp_path / "watch").mkdir()
+    (tmp_path / "watch/pyproject.toml").write_text(
+        f'[project]\ndependencies = ["streamcast-client{watch_pin}"]\n'
     )
     result, _ = _run(
         tmp_path,
@@ -89,10 +98,11 @@ def test_both_versions_must_match_the_tag(tmp_path, root, client, pin, success):
         {
             "uv": [
                 (["version", "--short", "--package", "streamcast-client"], client, 0),
+                (["version", "--short", "--package", "streamcast-watch"], watch, 0),
                 (["version", "--short"], root, 0),
             ]
         },
-        tag="v0.31.0",
+        tag="v0.33.0",
     )
     assert (result.returncode == 0) == success, result.stderr
 
@@ -168,6 +178,7 @@ def test_the_client_publishes_before_streamcast(tmp_path):
     assert [s["name"] for s in uploads] == [
         "Publish streamcast-client",
         "Publish streamcast",
+        "Publish streamcast-watch",
     ]
     staging = _step("publish", "Separate the distributions for ordered uploads")
     assert steps.index(staging) < steps.index(uploads[0])
@@ -175,9 +186,13 @@ def test_the_client_publishes_before_streamcast(tmp_path):
         assert "if" not in step
         assert "continue-on-error" not in step
 
-    # Run the actual partition command on both wheel and sdist names. The two
+    # Run the actual partition command on wheel and sdist names. All three
     # action inputs must point at disjoint, complete artifact sets.
     artifacts = {
+        "packages/watch/": {
+            "streamcast_watch-0.31.0-py3-none-any.whl",
+            "streamcast_watch-0.31.0.tar.gz",
+        },
         "packages/client/": {
             "streamcast_client-0.31.0-py3-none-any.whl",
             "streamcast_client-0.31.0.tar.gz",
@@ -194,7 +209,11 @@ def test_the_client_publishes_before_streamcast(tmp_path):
 
     result, _ = _run(tmp_path, "publish", staging["name"], {})
     assert result.returncode == 0, result.stderr
-    for upload, directory in zip(uploads, artifacts, strict=True):
+    for upload, directory in zip(
+        uploads,
+        ("packages/client/", "packages/streamcast/", "packages/watch/"),
+        strict=True,
+    ):
         assert upload["with"] == {
             "packages-dir": directory,
             "skip-existing": "true",
@@ -214,38 +233,57 @@ def test_publication_keeps_the_tag_and_approval_gates():
     assert jobs["publish"]["environment"]["name"] == "pypi"
     assert jobs["ghcr-build"]["needs"] == "publish"
     assert jobs["ghcr-image"]["needs"] == "ghcr-build"
+    assert jobs["ghcr-watch-build"]["needs"] == "publish"
+    assert jobs["ghcr-watch-image"]["needs"] == "ghcr-watch-build"
+    assert jobs["publish"]["permissions"] == {"id-token": "write"}
     assert jobs["ghcr-chart"]["needs"] == "publish"
     assert jobs["ghcr-latest"]["needs"] == ["ghcr-image", "github-release"]
     assert jobs["ghcr-latest"]["concurrency"] == {
         "group": "ghcr-latest",
         "cancel-in-progress": "false",
     }
-    for name in ("ghcr-build", "ghcr-image", "ghcr-chart", "ghcr-latest"):
+    for name in (
+        "ghcr-build",
+        "ghcr-image",
+        "ghcr-watch-build",
+        "ghcr-watch-image",
+        "ghcr-chart",
+        "ghcr-latest",
+    ):
         assert jobs[name]["permissions"]["packages"] == "write"
         assert "if" not in jobs[name]  # A failed dependency cannot be bypassed.
         if name != "ghcr-latest":
             assert "concurrency" not in jobs[name]
 
 
-def test_native_architectures_publish_by_digest():
-    job = _workflow()["jobs"]["ghcr-build"]
+@pytest.mark.parametrize("prefix, suffix", [("ghcr", ""), ("ghcr-watch", "-watch")])
+def test_native_architectures_publish_by_digest(prefix, suffix):
+    job = _workflow()["jobs"][f"{prefix}-build"]
+    assert job["env"]["IMAGE"] == "ghcr.io/${{ github.repository }}" + suffix
     assert job["strategy"]["matrix"]["include"] == [
         {"arch": "amd64", "runner": "ubuntu-24.04"},
         {"arch": "arm64", "runner": "ubuntu-24.04-arm"},
     ]
     build = next(s for s in job["steps"] if s.get("id") == "build")
     assert build["with"]["platforms"] == "linux/${{ matrix.arch }}"
-    assert build["with"]["file"] == "docker/Dockerfile"
+    assert build["with"]["file"] == (
+        "docker/watch.Dockerfile" if suffix else "docker/Dockerfile"
+    )
+    assert build["uses"] == "docker/build-push-action@v6"
+    assert "provenance" not in build["with"]  # Same BuildKit default for both images.
     assert build["with"]["outputs"] == (
         "type=image,name=${{ env.IMAGE }},"
         "push-by-digest=true,name-canonical=true,push=true"
     )
     upload = next(s for s in job["steps"] if "upload-artifact" in s.get("uses", ""))
-    assert upload["with"]["name"] == "image-digest-${{ matrix.arch }}"
+    assert (
+        upload["with"]["name"]
+        == ("watch-" if suffix else "") + "image-digest-${{ matrix.arch }}"
+    )
     assert upload["with"]["retention-days"] == "1"
-    download = _workflow()["jobs"]["ghcr-image"]["steps"][0]
+    download = _workflow()["jobs"][f"{prefix}-image"]["steps"][0]
     assert download["with"] == {
-        "pattern": "image-digest-*",
+        "pattern": ("watch-" if suffix else "") + "image-digest-*",
         "path": "digests",
         "merge-multiple": "true",
     }
@@ -254,7 +292,8 @@ def test_native_architectures_publish_by_digest():
 @pytest.mark.parametrize(
     "hashes", [("a" * 64, "b" * 64), ("a" * 64,), ("bad", "b" * 64)]
 )
-def test_merge_requires_two_digests_and_tags_the_same_manifest(tmp_path, hashes):
+@pytest.mark.parametrize("job", ["ghcr-image", "ghcr-watch-image"])
+def test_merge_requires_two_digests_and_tags_the_same_manifest(tmp_path, hashes, job):
     (tmp_path / "digests").mkdir()
     for digest in hashes:
         (tmp_path / "digests" / digest).touch()
@@ -263,7 +302,7 @@ def test_merge_requires_two_digests_and_tags_the_same_manifest(tmp_path, hashes)
     (tmp_path / "calls.jsonl").touch()
     result, calls = _run(
         tmp_path,
-        "ghcr-image",
+        job,
         "Merge release digests",
         {"docker": [(["buildx", "imagetools", "create"], "", 0)]},
     )
@@ -494,22 +533,19 @@ def _steps_in_one_checkout(
     return results, [json.loads(line) for line in calls.read_text().splitlines()]
 
 
-GUARD = "The release carries exactly the two distributions"
+GUARD = "The release carries exactly the three distributions"
 RELEASED = [
     "dist/streamcast-0.31.0-py3-none-any.whl",
     "dist/streamcast-0.31.0.tar.gz",
     "dist/streamcast_client-0.31.0-py3-none-any.whl",
     "dist/streamcast_client-0.31.0.tar.gz",
+    "dist/streamcast_watch-0.31.0-py3-none-any.whl",
+    "dist/streamcast_watch-0.31.0.tar.gz",
 ]
 
 
-def test_the_github_release_attaches_exactly_the_two_distributions(tmp_path):
-    """The build job's steps from `Build` to the artifact, then the GitHub
-    release's `gh release create`, in one directory: the release attaches
-    the two distributions' sdist and wheel, and nothing from the watch,
-    which is in the workspace and not released. Falsified by building with
-    `uv build --all-packages` again: the guard refused the watch's two files,
-    and with the guard made a no-op, `gh` was handed all six."""
+def test_the_github_release_attaches_exactly_the_three_distributions(tmp_path):
+    """Build, guard and attach exactly all three distributions' archives."""
     steps = _workflow()["jobs"]["build"]["steps"]
     names = [step.get("name") for step in steps]
     assert names.index("Build") < names.index(GUARD)
@@ -546,7 +582,7 @@ def test_the_github_release_attaches_exactly_the_two_distributions(tmp_path):
         (
             [
                 *(Path(f).name for f in RELEASED),
-                "streamcast_watch-0.31.0-py3-none-any.whl",
+                "unexpected-0.31.0-py3-none-any.whl",
             ],
             False,
         ),
@@ -563,21 +599,21 @@ def test_the_github_release_attaches_exactly_the_two_distributions(tmp_path):
             [
                 *(Path(f).name for f in RELEASED),
                 ".gitignore",
-                "streamcast_watch-0.31.0.tar.gz",
+                "unexpected-0.31.0.tar.gz",
             ],
             False,
         ),
     ],
     ids=[
-        "exactly-two",
-        "watch-wheel",
+        "exactly-three",
+        "unexpected-wheel",
         "missing-one",
         "wrong-version",
         "extra-wheel",
         "uv-gitignore",
         "uv-gitignore-is-not-an-archive",
         "other-dotfile",
-        "uv-gitignore-and-watch",
+        "uv-gitignore-and-extra",
     ],
 )
 def test_the_dist_guard_refuses_anything_else(tmp_path, files, success):
@@ -595,7 +631,7 @@ def test_the_guard_accepts_a_real_uv_build(tmp_path):
     writes its own `.gitignore` into dist/, which a fake uv once left out, and
     the guard that refused it would have stopped the next release before the
     upload. The tag is this tree's version, so the archives have the names the
-    guard wants; the release attaches the four archives and not the bookkeeping."""
+    guard wants; the release attaches the six archives and not the bookkeeping."""
     root = WORKFLOW.parents[2]
     checkout = tmp_path / "checkout"
     tracked = subprocess.run(
@@ -633,6 +669,8 @@ def test_the_guard_accepts_a_real_uv_build(tmp_path):
             f"dist/streamcast-{version}.tar.gz",
             f"dist/streamcast_client-{version}-py3-none-any.whl",
             f"dist/streamcast_client-{version}.tar.gz",
+            f"dist/streamcast_watch-{version}-py3-none-any.whl",
+            f"dist/streamcast_watch-{version}.tar.gz",
             "--notes-file",
             "notes.md",
             "--verify-tag",

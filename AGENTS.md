@@ -285,7 +285,8 @@ a sentence the change does not need.
     cap below litelink's next minor, extend the pin comment with what the new version
     brings, and relock with `uv lock --refresh-package litelink` (uv's index cache lags
     a fresh upload).
-  - `build: X.Y.Z`, which bumps `version` and renames `## Unreleased` to
+  - `build: X.Y.Z`, which bumps every distribution's `version`, both exact client
+    pins and the workspace lock entries together, and renames `## Unreleased` to
     `## X.Y.Z — <date>`.
 
   It is a minor release for new or breaking API, and a patch for fixes.
@@ -300,13 +301,16 @@ a sentence the change does not need.
   (`git rev-parse origin/main^{tree}` equals `git rev-parse <pr-head>^{tree}`), and
   needs no second run on `main`; one that was behind, or merged after another landed,
   waits for `main`'s run. A run still pending is not a pass.
-- **Watch the release workflow through, and confirm both uploads** at
-  `https://pypi.org/pypi/streamcast-client/X.Y.Z/json` and
-  `https://pypi.org/pypi/streamcast/X.Y.Z/json`; the projects' own JSON is cached and
-  lags behind. The tag matches both distribution versions and the exact client pin
-  before building. Publication uploads `streamcast-client` first, then `streamcast`,
-  so the full distribution's dependency exists when it becomes available. A retry
+- **Watch the release workflow through, and confirm every distribution upload** at
+  `https://pypi.org/pypi/streamcast-client/X.Y.Z/json`,
+  `https://pypi.org/pypi/streamcast/X.Y.Z/json` and
+  `https://pypi.org/pypi/streamcast-watch/X.Y.Z/json`; the projects' own JSON is cached and
+  lags behind. The tag matches every distribution version and both exact client pins
+  before building. Publication uploads `streamcast-client` first, then `streamcast`
+  and `streamcast-watch`, so their dependency exists when they become available. A retry
   skips files already on PyPI, including an upload whose acknowledgement was lost.
+- **Release preparation and image digests:** see [`docs/RELEASE.md`](docs/RELEASE.md).
+  The first release carrying the watch is 0.33.0.
 - **A release that splits a deployment is yanked on PyPI**, with a reason that names the
   release to use instead and the issue.
 

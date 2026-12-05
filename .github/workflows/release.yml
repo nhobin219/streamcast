@@ -25,25 +25,27 @@ jobs:
       # fact, and PyPI will not let the second one be corrected later: a release
       # is immutable, so a `v0.2.0` tag that ships 0.1.0 burns the version
       # number. Fail before anything is built.
-      - name: Tag matches both packaged versions and the client pin
+      - name: Tag matches every packaged version and client pin
         run: |
           tagged="${GITHUB_REF_NAME#v}"
           packaged=$(uv version --short)
           client=$(uv version --short --package streamcast-client)
-          if [ "$tagged" != "$packaged" ] || [ "$tagged" != "$client" ]; then
-            echo "tag $GITHUB_REF_NAME declares $tagged, streamcast says $packaged, streamcast-client says $client" >&2
+          watch=$(uv version --short --package streamcast-watch)
+          if [ "$tagged" != "$packaged" ] || [ "$tagged" != "$client" ] || [ "$tagged" != "$watch" ]; then
+            echo "tag $GITHUB_REF_NAME declares $tagged, streamcast says $packaged, streamcast-client says $client, streamcast-watch says $watch" >&2
             exit 1
           fi
           python3 - <<'PY'
           import os, tomllib
           from pathlib import Path
 
-          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
           pin = f"streamcast-client=={os.environ['GITHUB_REF_NAME'][1:]}"
-          if pin not in project["dependencies"]:
-              raise SystemExit(f"streamcast must require {pin} exactly")
+          for path in ("pyproject.toml", "watch/pyproject.toml"):
+              project = tomllib.loads(Path(path).read_text())["project"]
+              if pin not in project["dependencies"]:
+                  raise SystemExit(f"{path} must require {pin} exactly")
           PY
-          echo "both distributions and the client pin match $tagged"
+          echo "every distribution and client pin match $tagged"
 
       # A pushed tag cannot be corrected without re-running this workflow, so
       # its message is checked here too: annotated, reading "streamcast X.Y.Z"
@@ -94,19 +96,16 @@ jobs:
                   raise SystemExit(f"{path}: release sources must be {allowed!r}")
           PY
 
-      # Pure Python, two distributions. No build hook and nothing vendored —
-      # litelink carries binaries and needs a wheel per platform; this does not.
-      # Each is built by name, never `--all-packages`: the workspace also holds
-      # `streamcast-watch`, which is not released yet, and every file in dist/
-      # is uploaded to PyPI's partition below and attached to the GitHub
-      # release.
+      # Pure Python, three distributions. Build each by name so every file
+      # shipped through dist/ is an explicit release member.
       - name: Build
         run: |
           uv build --package streamcast
           uv build --package streamcast-client
+          uv build --package streamcast-watch
           ls -la dist/
 
-      # What a release carries, exactly: both distributions' sdist and wheel at
+      # What a release carries, exactly: every distribution's sdist and wheel at
       # the tag's version, and nothing else. The publish partition and the
       # GitHub release both take dist/ whole, so a file here is a file shipped.
       #
@@ -116,7 +115,7 @@ jobs:
       # is never shipped: the upload below sets `include-hidden-files: false`
       # (its default) and says so, and the shell globs that move and attach
       # `dist/*` skip a dotfile. Any other file, hidden or not, still fails.
-      - name: The release carries exactly the two distributions
+      - name: The release carries exactly the three distributions
         run: |
           python3 - <<'PY'
           import os
@@ -125,7 +124,7 @@ jobs:
           version = os.environ["GITHUB_REF_NAME"][1:]
           want = {
               f"{name}-{version}{suffix}"
-              for name in ("streamcast", "streamcast_client")
+              for name in ("streamcast", "streamcast_client", "streamcast_watch")
               for suffix in (".tar.gz", "-py3-none-any.whl")
           }
           uv_bookkeeping = ".gitignore"
@@ -287,10 +286,11 @@ jobs:
           path: dist/
       - name: Separate the distributions for ordered uploads
         run: |
-          mkdir -p packages/client packages/streamcast
+          mkdir -p packages/client packages/streamcast packages/watch
           mv dist/streamcast_client-* packages/client/
           mv dist/streamcast-* packages/streamcast/
-      # If the second upload fails, the first leaves only an unused client
+          mv dist/streamcast_watch-* packages/watch/
+      # If a dependent upload fails, the first leaves only an unused client
       # version. A retry skips files PyPI already has, including a lost ack.
       - name: Publish streamcast-client
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -301,6 +301,11 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/streamcast/
+          skip-existing: true
+      - name: Publish streamcast-watch
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/watch/
           skip-existing: true
 
   github-release:
@@ -397,6 +402,85 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge release digests
+        shell: bash
+        run: |
+          sources=()
+          for digest in digests/*; do
+            hash="${digest##*/}"
+            [[ "$hash" =~ ^[a-f0-9]{64}$ ]]
+            sources+=("$IMAGE@sha256:$hash")
+          done
+          test "${#sources[@]}" -eq 2
+          docker buildx imagetools create \
+            --tag "$IMAGE:${GITHUB_REF_NAME#v}" \
+            --tag "$IMAGE:$GITHUB_SHA" "${sources[@]}"
+
+  ghcr-watch-build:
+    name: Publish watch image digest (${{ matrix.arch }})
+    needs: publish
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}-watch
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Each runner builds its native architecture. The release manifest joins
+      # immutable digests, so neither architecture can overwrite the other.
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          file: docker/watch.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: watch-image-digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  ghcr-watch-image:
+    name: Publish versioned multi-architecture watch image
+    needs: ghcr-watch-build
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}-watch
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: watch-image-digest-*
           path: digests
           merge-multiple: true
       - uses: docker/setup-buildx-action@v3
