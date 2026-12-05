@@ -44,3 +44,27 @@ def test_statvfs_failure_omits_the_profile_and_logs_once(caplog):
     assert len(caplog.records) == 1
     assert "errno=5" in caplog.text
     assert "private" not in caplog.text
+
+
+def test_independent_filesystem_readers_measure_their_own_paths():
+    calls = []
+
+    def statvfs(path):
+        calls.append(path)
+        blocks = 100 if path == Path("/backup") else 200
+        return os.statvfs_result((4096, 1024, blocks, 40, 30, 0, 0, 0, 0, 255))
+
+    backup = _filesystems.FilesystemUsage(Path("/backup"), statvfs)
+    cache = _filesystems.FilesystemUsage(Path("/cache"), statvfs)
+    assert calls == []
+    assert backup.sample() == {
+        "used_bytes": 61440,
+        "available_bytes": 30720,
+        "capacity_bytes": 102400,
+    }
+    assert cache.sample() == {
+        "used_bytes": 163840,
+        "available_bytes": 30720,
+        "capacity_bytes": 204800,
+    }
+    assert calls == [Path("/backup"), Path("/cache")]

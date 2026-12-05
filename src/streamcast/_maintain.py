@@ -79,6 +79,8 @@ import litelink
 import msgspec
 
 from streamcast import _metadata, _plan, _replicate, _retention, _spill
+from streamcast._passes import Completed as Completed
+from streamcast._passes import Failed as Failed
 from streamcast._process import popen
 
 if TYPE_CHECKING:
@@ -332,18 +334,6 @@ def _flush_slot(role: str, flush_every: float) -> int:
     return math.floor((time.time() - lag) / flush_every)
 
 
-@dataclass(frozen=True)
-class Completed:
-    """A retention invocation returned, including a no-op."""
-
-
-@dataclass(frozen=True)
-class Failed:
-    """Only the failure kind crosses the public status boundary."""
-
-    kind: str
-
-
 def retain(
     streams: Sequence[tuple[Path, str]],
     logs: dict[str, litelink.WriteHandle],
@@ -377,11 +367,11 @@ def retain(
                 outcome = Completed()
 
         except RuntimeError as exc:
-            outcome = Failed(type(exc).__name__)
+            outcome = Failed.from_exception(exc)
             print(f"[retain] {name}: skipped: {exc}", file=sys.stderr, flush=True)
 
         except Exception as exc:  # noqa: BLE001 — see `sweep`
-            outcome = Failed(type(exc).__name__)
+            outcome = Failed.from_exception(exc)
             print(
                 f"[retain] {name}: retrying next pass: {exc}",
                 file=sys.stderr,
@@ -773,10 +763,7 @@ class _Follow:
     def retained(self, name: str, outcome: Completed | Failed) -> None:
         with self.mutex:
             previous = self.status.last_retain.get(name, _plan.Pass())
-            self.status.last_retain[name] = _plan.Pass(
-                time.time() if isinstance(outcome, Completed) else previous.ok_at,
-                outcome.kind if isinstance(outcome, Failed) else None,
-            )
+            self.status.last_retain[name] = previous.record(outcome, now=time.time())
 
     def change(self) -> bool:
         with self.mutex:

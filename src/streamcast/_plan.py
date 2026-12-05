@@ -16,6 +16,7 @@ from typing import Literal
 
 import msgspec
 
+from streamcast._passes import Pass as Pass
 from streamcast._spec import NAME
 
 
@@ -41,11 +42,6 @@ class Plan(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     litelink: str
     roles: dict[str, RolePlan]
     format: int = 1
-
-
-class Pass(msgspec.Struct):
-    ok_at: float | None = None
-    error: str | None = None
 
 
 class Status(msgspec.Struct):

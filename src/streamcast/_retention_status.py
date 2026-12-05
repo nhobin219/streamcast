@@ -23,12 +23,6 @@ def entries(
             if status is None
             else status.last_retain.get(str(Path(home) / name), Pass())
         )
-        opened = stats[name].started_ts
-        result[name] = {
-            "ok_at": record.ok_at,
-            "age_s": now
-            - max(opened, record.ok_at if record.ok_at is not None else opened),
-            "error": record.error,
-        }
+        result[name] = record.entry(now=now, started_at=stats[name].started_ts)
 
     return result

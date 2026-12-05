@@ -749,6 +749,15 @@ a mounted app's object does — so it would be answering for something it cannot
   as `df` does. A failed sample omits that profile and logs its errno once for that
   request; the endpoint still succeeds.
 
+The signal implementations are role independent: `_filesystems.FilesystemUsage(path,
+statvfs)` reads a single configured path, and `_passes.Pass` records `Completed()`
+(including a no-op) or `Failed.from_exception(exc)` with an injected timestamp.
+A role owns and bounds its records by configured job names, encodes them in its
+status file, and restores them with msgspec. Retention is the first consumer.
+`filesystems` already permits another volume as a sibling profile; another job
+can publish a sibling of `retention` using the same `{ok_at, age_s, error}` entries.
+Thresholds belong to deployment rules, so neither signal encodes an alert policy.
+
 `BrokerConfig(stats=True)` serves `/stats` on the same listener; a string
 selects another absolute path and False disables it. `stats.read` grants filter
 individual streams. `served_at` permits clock-skew measurement. `StreamHandle.stats`

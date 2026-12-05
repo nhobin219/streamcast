@@ -11,6 +11,10 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Added
 
+- Filesystem readings and persisted completed-pass records are reusable classes,
+  composed by the broker with configured paths and by retention with stream keys.
+  The `/stats` and status-file shapes stay the same.
+
 - `/stats` reports completed retention age for readable streams under external
   maintenance, preserving each last success in the role status file across sidecar
   restarts within the pod. No-op passes count; failures retain the last success and
@@ -23,8 +27,9 @@ there was nothing to have changed from. Everything above it is ordinary.
   median **0.579 → 1.595 ms**, p95 **0.620 → 2.340 ms**. These are local request
   timings, not network or deployment measurements.
 
-This is additive API for the planned 0.34.0 minor. The watch integration and operator
-approval of #289's D1–D6 are pending; this change must not be merged or released yet.
+This is additive API for the planned 0.34.0 minor. The watch integration is pending; release requires its reviewed caller.
+The approved #289 decisions set deployment rules to 3 h and 75%; thresholds
+are not broker configuration.
 
 ## 0.33.0 — 2026-12-05
 
