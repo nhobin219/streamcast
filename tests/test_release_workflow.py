@@ -107,6 +107,48 @@ def test_every_version_and_pin_must_match_the_tag(
     assert (result.returncode == 0) == success, result.stderr
 
 
+@pytest.mark.parametrize(
+    ("path", "stale"),
+    [
+        ("README.md", "ghcr.io/nhobin219/streamcast-watch:9.8.6"),
+        ("client/README.md", "ghcr.io/nhobin219/streamcast-watch:9.8.6"),
+        ("docs/API.md", "ghcr.io/nhobin219/streamcast-watch:9.8.6"),
+        ("watch/README.md", "ghcr.io/nhobin219/streamcast-watch:9.8.6"),
+        ("watch/README.md", "streamcast-watch==9.8.6"),
+        ("watch/README.md", "streamcast-watch[aws]==9.8.6"),
+        ("charts/streamcast/README.md", 'tag: "9.8.6"'),
+    ],
+)
+@pytest.mark.parametrize("broken", [False, True])
+def test_documented_versions_must_match_the_tag(tmp_path, path, stale, broken):
+    name = "Documented install and image versions match the tag"
+    steps = _workflow()["jobs"]["build"]["steps"]
+    assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
+    root = WORKFLOW.parents[2]
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    paths = (
+        "README.md",
+        "client/README.md",
+        "docs/API.md",
+        "watch/README.md",
+        "charts/streamcast/README.md",
+    )
+    for relative in paths:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text((root / relative).read_text().replace(version, "9.8.7"))
+
+    if broken:
+        # Leave valid examples present: every concrete version must match.
+        target = tmp_path / path
+        target.write_text(target.read_text() + "\n" + stale + "\n")
+
+    result, _ = _run(tmp_path, "build", name, {}, tag="v9.8.7")
+    assert (result.returncode == 0) != broken, result.stderr
+    if broken:
+        assert path in result.stderr
+
+
 BOTH = (
     "streamcast-client = { workspace = true }\nstreamcast-watch = { workspace = true }"
 )

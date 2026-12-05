@@ -17,7 +17,11 @@ publication. Follow AGENTS.md's release PR procedure: bump `version` in root,
 watch), run `uv lock` to update the workspace entries, and date the changelog.
 A release PR sets all three project versions, both exact client pins, the workspace
 lock entries and the chart version/appVersion to X.Y.Z, and dates the changelog
-for that release.
+for that release. Bump the watch image tags in `README.md`, `client/README.md`,
+`docs/API.md` and `watch/README.md`, the watch install pins in `watch/README.md`,
+and the broker image tag in `charts/streamcast/README.md` together. The release
+guard checks these documented versions against the tag so published descriptions
+point to the matching images.
 
 Before the 0.33.0 tag, a person must:
 
@@ -29,11 +33,13 @@ Before the 0.33.0 tag, a person must:
 - Ensure the new GHCR package **ghcr.io/nhobin219/streamcast-watch** permits this
   repository's `GITHUB_TOKEN` to write (inherit repository permissions, or grant
   `nhobin219/streamcast` Actions write access if the package already exists). Ensure
-  downstream pulls are allowed: public visibility for anonymous pulls, or
-  `read:packages` access for the credential used by hhr-infra's ECR pull-through
-  cache. GHCR creates new packages private; if it does not yet exist, arrange the
-  visibility/read grant immediately after the first workflow creates it. No package
-  is pre-published to prepare this. These settings prevent upload or cache-pull denial.
+  **public visibility for anonymous pulls**, as the published READMEs require,
+  including pulls through hhr-infra's ECR pull-through cache. GHCR creates new
+  packages private; for a new package, make it public immediately after the first
+  workflow creates it and verify an anonymous pull of the release version.
+  `read:packages` access alone does not satisfy the public installation instructions.
+  The watch image is published publicly at `ghcr.io/nhobin219/streamcast-watch`;
+  the controller verified this on 2026-12-05 by anonymously pulling version 0.33.0.
 - Obtain review of the hhr-infra watch deployment caller and the maintainer's approval
   of the 0.33.0 release commit/tag, as AGENTS.md requires for a new public feature.
   Merge the release PR and confirm its main tree passed CI before tagging.
