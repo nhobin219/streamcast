@@ -1,4 +1,4 @@
-"""`WorkloadPublisher`: what Kubernetes says of each target, as OTel metric rows.
+"""`WorkloadPublisher`: workload and broker stats sources, as OTel metric rows.
 
     targets:
       - name: sortie-broker
@@ -22,10 +22,15 @@ publishes one batch to the metrics stream (`names`):
   `initContainerStatuses` (native sidecars restart there) and
   `containerStatuses`;
 * `watch.heartbeat` (gauge, `service` = `streamcast-watch-publisher`): the
-  number of targets read, **only when every target was read**. A heartbeat
+  number of workload targets and stats sources read, **only when all were read**. A heartbeat
   says the publisher is alive, sees every target, and the broker took its
   batch; one target it cannot read (an RBAC 403, a missing namespace) stops
   it, and the stale rule says the watch is blind.
+
+Optional `stats: [{name, url}]` sources are read through `BrokerStats` once per
+iteration. Retention ages and filesystem use become rows through reusable signal
+classes. Each source validates whole before contributing; a failed stats read also
+withholds the heartbeat. The watch retains no age or boot-clock history.
 
 A Service's ready endpoints are counted once each across its slices (by the
 pod they point at, else by their addresses), so a dual-stack Service's two
@@ -63,7 +68,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import yaml
 
-from streamcast_watch import names, otel
+from streamcast_watch import brokerstats, names, otel
 from streamcast_watch.kube import KubeError
 from streamcast_watch.sink import SendFailed
 
@@ -121,6 +126,12 @@ class Target:
 
 
 @dataclass(frozen=True, slots=True)
+class StatsTarget:
+    name: str
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
 class TargetsFile:
     """The publisher's targets, checked whole at load.
 
@@ -132,6 +143,7 @@ class TargetsFile:
     """
 
     targets: tuple[Target, ...]
+    stats: tuple[StatsTarget, ...] = ()
 
     @classmethod
     def load(cls, path: Path | str) -> TargetsFile:
@@ -151,8 +163,12 @@ class TargetsFile:
 
     @classmethod
     def parse(cls, data: object) -> TargetsFile:
-        if not isinstance(data, dict) or set(data) != {"targets"}:
-            msg = "a targets file is a mapping with one key, targets:"
+        if (
+            not isinstance(data, dict)
+            or "targets" not in data
+            or set(data) - {"targets", "stats"}
+        ):
+            msg = "a targets file is a mapping with targets: and optional stats:"
             raise TargetsError(msg)
 
         entries = data["targets"]
@@ -183,7 +199,36 @@ class TargetsFile:
             seen.add(target.name)
             targets.append(target)
 
-        return cls(tuple(targets))
+        stats = data.get("stats", [])
+        if not isinstance(stats, list):
+            raise TargetsError("field 'stats': is a list")
+
+        sources = []
+        seen = set()
+        for index, entry in enumerate(stats, 1):
+            prefix = f"stats #{index}: field"
+            if not isinstance(entry, dict) or set(entry) != {"name", "url"}:
+                raise TargetsError(f"{prefix} 'stats': requires name and url")
+
+            name = entry["name"]
+            if (
+                not isinstance(name, str)
+                or not _DNS_LABEL.fullmatch(name)
+                or name in seen
+            ):
+                raise TargetsError(
+                    f"{prefix} 'name': requires a distinct RFC 1123 label"
+                )
+
+            if not brokerstats.valid_url(entry["url"]):
+                raise TargetsError(
+                    f"{prefix} 'url': requires http(s) without credentials, query or fragment"
+                )
+
+            seen.add(name)
+            sources.append(StatsTarget(name, entry["url"]))
+
+        return cls(tuple(targets), tuple(sources))
 
 
 def _target(raw: object) -> Target:
@@ -280,6 +325,10 @@ class Kube(Protocol):
     async def list(self, path: str, params: Mapping[str, str]) -> dict[str, Any]: ...
 
 
+class StatsReader(Protocol):
+    async def read(self, url: str) -> dict[str, Any]: ...
+
+
 class _Shape(ValueError):
     """A list object without the fields the publisher reads."""
 
@@ -292,11 +341,17 @@ class WorkloadPublisher:
         sink: Sink,
         settings: PublisherSettings,
         *,
+        stats: StatsReader | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        if targets.stats and stats is None:
+            raise ValueError("stats sources require a reader")
+
         self.targets = targets.targets
+        self.stats = targets.stats
+        self._stats = stats
         self._kube = kube
         self._sink = sink
         self._settings = settings
@@ -307,7 +362,7 @@ class WorkloadPublisher:
         """When an iteration last finished or was cut, or the loop started,
         by `monotonic`; None before `run`."""
 
-        self._unreadable: dict[str, str] = {}
+        self._unreadable: dict[tuple[str, str], str] = {}
         """Each target that failed last time, and how: logged on a change."""
 
         self._dropping: str | None = None
@@ -357,7 +412,21 @@ class WorkloadPublisher:
             self._read(target)
             read += 1
 
-        if read == len(self.targets):
+        for source in self.stats:
+            try:
+                assert self._stats is not None
+                data = await self._stats.read(source.url)
+                observed = brokerstats.rows(data, source.name, self._clock())
+            except (brokerstats.StatsError, TimeoutError) as exc:
+                why = type(exc).__name__ if isinstance(exc, TimeoutError) else str(exc)
+                self._failed(source, why)
+                continue
+
+            rows.extend(observed)
+            self._read(source)
+            read += 1
+
+        if read == len(self.targets) + len(self.stats):
             rows.append(
                 otel.point(
                     names.HEARTBEAT, read, at=self._clock(), service=names.PUBLISHER
@@ -409,8 +478,8 @@ class WorkloadPublisher:
 
         raise KubeError(failure)
 
-    def _failed(self, target: Target, why: str) -> None:
-        if self._unreadable.get(target.name) != why:
+    def _failed(self, target: Target | StatsTarget, why: str) -> None:
+        if self._unreadable.get((type(target).__name__, target.name)) != why:
             log.warning(
                 "target %s cannot be read (%s): none of its rows is published, "
                 "and the heartbeat is withheld; logged once while it fails "
@@ -419,10 +488,10 @@ class WorkloadPublisher:
                 why,
             )
 
-        self._unreadable[target.name] = why
+        self._unreadable[(type(target).__name__, target.name)] = why
 
-    def _read(self, target: Target) -> None:
-        if self._unreadable.pop(target.name, None) is not None:
+    def _read(self, target: Target | StatsTarget) -> None:
+        if self._unreadable.pop((type(target).__name__, target.name), None) is not None:
             log.warning("target %s is readable again", target.name)
 
 

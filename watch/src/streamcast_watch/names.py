@@ -31,6 +31,14 @@ ANNOUNCED: Final = "watch.alert.announced"
 
 # -- attributes ---------------------------------------------------------------------
 
+RETENTION_AGE: Final = "streamcast.retention.age"
+FILESYSTEM_USAGE: Final = "system.filesystem.usage"
+FILESYSTEM_LIMIT: Final = "system.filesystem.limit"
+FILESYSTEM_UTILIZATION: Final = "system.filesystem.utilization"
+STREAM: Final = "streamcast.stream"
+STORAGE_PROFILE: Final = "streamcast.storage.profile"
+FILESYSTEM_STATE: Final = "system.filesystem.state"
+
 TARGET: Final = "watch.target"
 RULE: Final = "watch.rule"
 NAMESPACE: Final = "k8s.namespace.name"
@@ -43,6 +51,8 @@ CONTAINER_NAME: Final = "k8s.container.name"
 IDENTITY: Final = frozenset(
     {
         TARGET,
+        STREAM,
+        STORAGE_PROFILE,
         RULE,
         NAMESPACE,
         SERVICE_NAME,
