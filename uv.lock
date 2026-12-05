@@ -2101,7 +2101,7 @@ wheels = [
 
 [[package]]
 name = "streamcast"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -2165,7 +2165,7 @@ dev = [
 
 [[package]]
 name = "streamcast-client"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "client" }
 dependencies = [
     { name = "msgspec" },
