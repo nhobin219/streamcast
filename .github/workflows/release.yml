@@ -68,18 +68,25 @@ jobs:
           fi
           echo "tag reads \"$want\""
 
-      # The client workspace source builds the two distributions together.
-      # Other overrides can test dependencies different from the published
-      # floors while leaving no trace in wheel metadata, so refuse them.
-      - name: Only the client workspace source is allowed
+      # The workspace sources build the distributions together: the client,
+      # which streamcast pins, and the watch, which only the dev group names
+      # (uv requires a source for a workspace member it depends on). Other
+      # overrides can test dependencies different from the published floors
+      # while leaving no trace in wheel metadata, so refuse them.
+      - name: Only the workspace sources are allowed
         run: |
           python3 - <<'PY'
           import tomllib
           from pathlib import Path
 
+          workspace = {"workspace": True}
           for path, allowed in (
-              ("pyproject.toml", {"streamcast-client": {"workspace": True}}),
+              (
+                  "pyproject.toml",
+                  {"streamcast-client": workspace, "streamcast-watch": workspace},
+              ),
               ("client/pyproject.toml", {}),
+              ("watch/pyproject.toml", {}),
           ):
               project = tomllib.loads(Path(path).read_text())
               sources = project.get("tool", {}).get("uv", {}).get("sources", {})

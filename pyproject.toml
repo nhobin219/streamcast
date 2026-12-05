@@ -156,6 +156,9 @@ dev = [
     "opentelemetry-sdk>=1.45.0",
     "opentelemetry-instrumentation-logging>=0.66b0",
     "opentelemetry-exporter-otlp-proto-http>=1.45.0",
+    # The alerter distribution (`watch/`), installed from the workspace: its
+    # tests run here, and `examples/otel/` imports the metrics schema from it.
+    "streamcast-watch",
 ]
 
 [tool.ruff]
@@ -183,7 +186,7 @@ ignore = ["E501"]
 [tool.ruff.format]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "client/tests"]
+testpaths = ["tests", "client/tests", "watch/tests"]
 # Must be the ini form rather than `addopts`: on pytest 9 the flag only appends
 # to `override_ini`, and `Config.parse` builds `_inicfg` from the command line
 # before injecting `addopts` and never recomputes it — so a typo'd mark
@@ -204,7 +207,11 @@ markers = [
 ]
 
 [tool.uv.workspace]
-members = ["client"]
+members = ["client", "watch"]
 
 [tool.uv.sources]
 streamcast-client = { workspace = true }
+# A dev dependency only: `streamcast` does not depend on the watch. The
+# examples import the OTel metrics schema from its one home there, and its
+# tests run in this suite.
+streamcast-watch = { workspace = true }

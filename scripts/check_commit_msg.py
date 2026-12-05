@@ -43,6 +43,7 @@ SCOPES = {
     "ci",  # workflows, hooks, Justfile
     "deps",  # dependency floors and the lockfile
     "examples",  # the demo scripts
+    "watch",  # streamcast-watch: the alerting subscriber under watch/
 }
 
 # Matches: type[(scope)][!]: description

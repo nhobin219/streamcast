@@ -11,54 +11,24 @@ import json
 import math
 from typing import TYPE_CHECKING, Any
 
+from streamcast_watch import otel
+
 import streamcast
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 # -- the schema pieces --------------------------------------------------------------
+#
+# In `streamcast_watch.otel`, beside the metrics schema that uses them, and
+# re-exported here for the log and span schemas: one home, so the three
+# signals' attributes and ids cannot drift apart.
 
-ANY_VALUE: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "string_value": {"type": ["string", "null"]},
-        "bool_value": {"type": ["boolean", "null"]},
-        "int_value": {"type": ["integer", "null"]},
-        "double_value": {"type": ["number", "null"]},
-        "bytes_value": {"type": ["string", "null"], "contentEncoding": "base64"},
-        "json_value": {"type": ["string", "null"]},
-    },
-    "required": [],
-    "additionalProperties": False,
-}
-"""OTel's `AnyValue`: exactly one field set, or none for an empty value."""
-
-ATTRIBUTES: dict[str, Any] = {
-    "type": ["object", "null"],
-    "additionalProperties": ANY_VALUE,
-}
-
-TRACE_ID: dict[str, Any] = {
-    "type": ["string", "null"],
-    "contentEncoding": "base16",
-    "format": "bytes16",
-}
-
-SPAN_ID: dict[str, Any] = {
-    "type": ["string", "null"],
-    "contentEncoding": "base16",
-    "format": "bytes8",
-}
-
-SCOPE: dict[str, Any] = {
-    "type": ["object", "null"],
-    "properties": {
-        "name": {"type": ["string", "null"]},
-        "version": {"type": ["string", "null"]},
-    },
-    "required": [],
-    "additionalProperties": False,
-}
+ANY_VALUE = otel.ANY_VALUE
+ATTRIBUTES = otel.ATTRIBUTES
+TRACE_ID = otel.TRACE_ID
+SPAN_ID = otel.SPAN_ID
+SCOPE = otel.SCOPE
 
 # -- the conversion ---------------------------------------------------------------
 

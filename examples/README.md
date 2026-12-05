@@ -340,7 +340,7 @@ current, and the question is a query.
 | `otel/common.py` | what the signals share: `AnyValue`, ids, scope, and publishing from OTel's export thread |
 | `otel/logs.py` | the log record's schema, its row conversion, and `StreamLogExporter` |
 | `otel/spans.py` | the span's schema, its row conversion, and `StreamSpanExporter` |
-| `otel/metrics.py` | the metric data point's schema, its row conversion, and `StreamMetricExporter` |
+| `otel/metrics.py` | the metric data point's schema (imported from `streamcast_watch.otel`), its row conversion, and `StreamMetricExporter` |
 | `otel/demo.py` | the two services, the broker, and the one-shot demo |
 | `otel/export.py` | rows back to OTel records, spans and metric exports, out through OTel's OTLP exporters |
 | `otel/services.py` | the producer: two services logging, tracing and recording metrics through OTel, publishing to the broker |
@@ -352,6 +352,10 @@ the column types any stream can declare: trace and span ids as hex binary,
 attributes as a map, OTel's `AnyValue` as a struct, a span's events and
 links as lists of structs, and a histogram's buckets as lists. The OTel packages are dev dependencies, for this
 example only.
+
+**The metrics schema has one home, in [`streamcast-watch`](../watch/README.md)**
+(`streamcast_watch.otel`), the subscriber that alerts on rules over metric rows;
+`metrics.py` and `common.py` import their schema pieces from there.
 
 **`otel/export.py` is an ordinary OTLP exporter.** OTel viewers are
 *receivers*: telemetry is pushed to them, and none subscribes to a WebSocket.

@@ -95,41 +95,63 @@ def test_both_versions_must_match_the_tag(tmp_path, root, client, pin, success):
     assert (result.returncode == 0) == success, result.stderr
 
 
+BOTH = (
+    "streamcast-client = { workspace = true }\nstreamcast-watch = { workspace = true }"
+)
+
+
 @pytest.mark.parametrize(
-    ("sources", "client_sources", "success"),
+    ("sources", "client_sources", "watch_sources", "success"),
     [
-        ("streamcast-client = { workspace = true }", "", True),
+        (BOTH, "", "", True),
+        (f'{BOTH}\nlitelink = {{ path = "../litelink" }}', "", "", False),
         (
-            'streamcast-client = { workspace = true }\nlitelink = { path = "../litelink" }',
+            f'{BOTH}\nlitelink = {{ git = "https://example.com/litelink" }}',
+            "",
             "",
             False,
         ),
         (
-            'streamcast-client = { workspace = true }\nlitelink = { git = "https://example.com/litelink" }',
+            'streamcast-client = { path = "client" }\n'
+            "streamcast-watch = { workspace = true }",
+            "",
             "",
             False,
         ),
-        ('streamcast-client = { path = "client" }', "", False),
-        ("streamcast-client = { workspace = true, editable = true }", "", False),
-        ("streamcast-client = { workspace = false }", "", False),
-        ("", "", False),
         (
-            "streamcast-client = { workspace = true }",
-            'msgspec = { path = "../msgspec" }',
+            "streamcast-client = { workspace = true }\n"
+            'streamcast-watch = { path = "watch" }',
+            "",
+            "",
             False,
         ),
+        (
+            "streamcast-client = { workspace = true, editable = true }\n"
+            "streamcast-watch = { workspace = true }",
+            "",
+            "",
+            False,
+        ),
+        ("streamcast-client = { workspace = true }", "", "", False),
+        ("", "", "", False),
+        (BOTH, 'msgspec = { path = "../msgspec" }', "", False),
+        (BOTH, "", 'pyyaml = { path = "../pyyaml" }', False),
     ],
 )
-def test_only_the_workspace_source_is_allowed(
-    tmp_path, sources, client_sources, success
+def test_only_the_workspace_sources_are_allowed(
+    tmp_path, sources, client_sources, watch_sources, success
 ):
-    name = "Only the client workspace source is allowed"
+    name = "Only the workspace sources are allowed"
     steps = _workflow()["jobs"]["build"]["steps"]
     assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
     (tmp_path / "pyproject.toml").write_text(f"[tool.uv.sources]\n{sources}\n")
     (tmp_path / "client").mkdir()
     (tmp_path / "client/pyproject.toml").write_text(
         f"[tool.uv.sources]\n{client_sources}\n"
+    )
+    (tmp_path / "watch").mkdir()
+    (tmp_path / "watch/pyproject.toml").write_text(
+        f"[tool.uv.sources]\n{watch_sources}\n"
     )
     result, _ = _run(tmp_path, "build", name, {})
     assert (result.returncode == 0) == success, result.stderr

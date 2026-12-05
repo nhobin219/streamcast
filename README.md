@@ -101,6 +101,9 @@ The full `streamcast` distribution includes the client at exactly the same versi
 and re-exports its objects. Its `connect` also supports archive catch-up and remote
 cursors. The examples below use the full install.
 
+To alert on rules over a stream, [`watch/`](watch/README.md) holds `streamcast-watch`,
+a subscriber built on the client alone. It is not yet released.
+
 ## API
 
 **`connect` and `publish` are the `websockets` client API.** Same shapes, and every
@@ -461,6 +464,9 @@ in here would be wrong for one of them and would look authoritative to whoever r
 So this reports numbers; your health check reads them and applies your rule.
 [`examples/fastapi_app.py`](examples/fastapi_app.py) shows both halves — `/stats` funnels
 the facts through, `/health` is the application deciding.
+[`streamcast-watch`](watch/README.md) is the same split as a service: its rules file is
+the application's rule, and a stream that stops delivering reads as stale after the
+rule's period, from outside the broker.
 
 **`last_send_age_s` is null until this process sends something**, which is why `uptime_s`
 is published beside it. After a restart the log still holds every row ever written, so

@@ -72,6 +72,10 @@ remote cursors and their options. Broker, snapshot, inbox and outbox APIs requir
 this full install. The two distributions release in lockstep with one tag and
 one changelog; wire compatibility remains governed by the protocol version.
 
+`streamcast-watch` (in `watch/`) is a subscriber that alerts on rules over streams,
+built on the client alone; see [Alerting on a stream](#alerting-on-a-stream-streamcast-watch).
+It is not yet released.
+
 ## `StreamHandle`
 
 ```python
@@ -2658,3 +2662,67 @@ file leaves supervision running and causes that probe to fail. The chart uses
 this probe for container liveness; the supervisor itself runs under tini.
 See [the chart requirements](../charts/streamcast/README.md) for kubelet settings
 and the limits of readiness isolation.
+
+## Alerting on a stream: `streamcast-watch`
+
+`streamcast-watch` is a separate distribution under `watch/`. It depends on
+`streamcast-client` at the same version and on PyYAML, never on the broker. It
+follows the streams a rules file names, keeps a bounded cache of the rows those rules
+match in memory, and sends one notice when a rule starts to hold and one when it
+clears. [`watch/README.md`](../watch/README.md) has the rules file and the
+reasoning. It is not yet released: `streamcast-watch` ships with the release after the
+Kubernetes publisher and the AWS seams land.
+
+```
+streamcast-watch alert --rules PATH --broker ws://HOST:PORT [--notifier log]
+streamcast-watch spec --stream NAME
+```
+
+`alert` checks the whole rules file before it connects. A file it cannot build exits
+with status 2 and names the rule and the field. It then follows `<broker>/<stream>`
+for each stream the rules name and evaluates every 15 seconds until SIGTERM. `spec`
+prints `{"NAME": {"name": "NAME", "schema": ...}}` with
+`streamcast_watch.otel.METRICS_SCHEMA`, the OTel metrics schema's one home, which
+`examples/otel/` also imports.
+
+```python
+streamcast_watch.RulesFile.load(path) -> RulesFile          # raises RulesError
+streamcast_watch.build_rules(rules_file) -> list[Rule]      # the one factory
+streamcast_watch.build_windows(rules, settings, started) -> dict[str, Window]
+streamcast_watch.Follower(uri, window, names, settings, *, clock=time.time,
+                          connect=streamcast_client.connect, sleep=asyncio.sleep)
+streamcast_watch.Alerter(rules, windows, views, notifier, liveness, settings, *,
+                         clock=time.time, sleep=asyncio.sleep)
+streamcast_watch.Settings(replay_rows=5_000, cache_max_points=20_000,
+                          evaluate_every=15.0, backoff_min=1.0, backoff_max=30.0,
+                          retry_max=120.0, beat_every=60.0, overdue=120.0)
+```
+
+- **`Follower.run()`** seeds a bounded replay at `max(EARLIEST, end_offset -
+  replay_rows)` from a live-only subscribe's greeting, subscribes with
+  `where={"name": [...]}` and `control={"replay_end"}`, and follows live. After a
+  drop it resumes at the next offset, and never below the replay's `ReplayEnd`
+  mark. A refused resume (`ahead`, `too_old`, `evicted`) seeds again. It never
+  returns or raises on a broker's refusal or a network error, and never uses
+  `catch_up`.
+- **`Window`** keeps a `Point` (`streamcast_ts`, `time_unix_nano`, series, value)
+  of each matching row, for the longest look-back of its rules and at most
+  `cache_max_points`. A row without `streamcast_ts` is dropped. Nothing is
+  written to disk.
+- **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
+  service, attribute equalities), `says`, `keep_firing_for`, `horizon`, and
+  `holds(window, now) -> Finding`. A subclass registered with `@register("kind")`
+  is a `kind:` in rules files. **`Stale`** holds when no matching row has a
+  `streamcast_ts` within `after`, measured from the window's start until one
+  arrives. **`Threshold`** holds when `points` of the last `of` `period`
+  intervals breach `below` or `above` after `min`, `max` or per-series `increase`.
+  An interval with no row does not breach.
+- **`Alerter.tick(now)`** evaluates every rule and moves each between OK and
+  FIRING: one ALARM, then one OK after `keep_firing_for` of not holding. It
+  delivers pending notices in order and beats liveness at most every `beat_every`,
+  and not while a notice has waited longer than `overdue`. `run()` ticks every
+  `evaluate_every`.
+- **`Notifier`**: `async send(notice: Notice) -> None`, raising `NotifyFailed`,
+  whose message names a status and never a body. `LogNotifier` logs.
+  **`Liveness`**: `async beat(now) -> None`; `NoLiveness` does nothing.
+

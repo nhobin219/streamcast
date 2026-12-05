@@ -44,6 +44,36 @@ there was nothing to have changed from. Everything above it is ordinary.
   a control frame is parsed again only after `decode` refuses it.
 - **Interop:** the matrix includes 0.31.0, and a client asking for control frames
   opens against every release in it with `control_kinds` empty and every row.
+- **`streamcast-watch`, a subscriber that alerts on stream rules** (`watch/`, a third
+  distribution in the workspace, built on `streamcast-client` and PyYAML only). Each
+  `Follower` replays a bounded window of a stream (`replay_rows`, 5,000 offsets below
+  the greeting's `end_offset`). It is filtered on the broker to the metric names its
+  rules read, then follows live. After a drop it resumes at the next offset, and
+  never below the replay's `ReplayEnd` mark, so a resume after a filtered replay that
+  matched nothing does not scan it again. A refused resume (`ahead`, `too_old`,
+  `evicted`) replays a bounded window again. The `Window` cache is memory only,
+  bounded by its rules' longest look-back and by `cache_max_points` (20,000), and is
+  rebuilt from the stream on every start: a cache, not a second copy. Rules are a
+  `Rule` base class with `Stale` and `Threshold` subclasses, loaded from one YAML file
+  that is checked whole at start. The check refuses an unknown kind, a duplicate
+  name, `points` outside `1..of`, a duration that is not above zero, an unknown key,
+  and a metric the watch does not write. Each refusal names the rule and the field.
+  **Absence alerts:** `Stale` ages a series from the later of its newest
+  `streamcast_ts` and the alerter's start. A broker that is down, a follower that
+  cannot connect and an alerter restarted with nothing to replay therefore all read
+  as stale after the rule's period. The `Alerter` evaluates every 15 s and sends one
+  ALARM and one OK per state change, the OK after `keep_firing_for` (5m) of not
+  holding. A notice that fails is retried with backoff and never dropped. The
+  `Notifier` and `Liveness` seams have `LogNotifier` and `NoLiveness` only. The CLI
+  is `streamcast-watch alert --rules PATH --broker URI --notifier log` and `spec
+  --stream NAME`. It is not released yet: the Kubernetes publisher, the AWS seams and
+  the image come next, and the release follows them.
+- **The OTel metrics schema has one home**, `streamcast_watch.otel.METRICS_SCHEMA`,
+  with the `AnyValue`, attribute, id and scope pieces it shares with the log and span
+  schemas. `examples/otel/metrics.py` and `common.py` import it rather than keeping a
+  copy; the schema is unchanged. The dev group installs `streamcast-watch` from the
+  workspace, so a release's allowed `[tool.uv.sources]` now includes
+  `streamcast-watch = { workspace = true }` beside the client's.
 
 ## 0.31.0 — 2026-12-02
 
