@@ -3,8 +3,9 @@
     streamcast-watch alert --rules rules.yaml --broker ws://broker:8765 --notifier log
     streamcast-watch spec --stream sortie-metrics
 
-`alert` loads and checks the rules file first, and exits 2 naming the rule
-and field if it cannot be built, before it connects to anything. It then
+`alert` loads and checks the rules file and builds its rules first, and exits
+2 naming the rule and field if it cannot (a threshold whose ring needs more
+than `Settings.max_buckets` included), before it connects to anything. It then
 follows each stream the rules name at `<broker>/<stream>` and evaluates the
 rules until SIGTERM or Ctrl-C.
 
@@ -41,6 +42,8 @@ from streamcast_watch.notify import LogNotifier
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from streamcast_watch.rules import Rule
+
 NOTIFIERS = ("log",)
 """The notifiers this build has. Delivery to a person (SNS) is the `aws`
 module's, behind its extra."""
@@ -74,8 +77,7 @@ def spec(stream: str) -> str:
     )
 
 
-async def alert(rules_file: RulesFile, broker: str, settings: Settings) -> None:
-    rules = build_rules(rules_file)
+async def alert(rules: list[Rule], broker: str, settings: Settings) -> None:
     started = time.time()
     windows = build_windows(rules, settings, started)
     followers = {
@@ -108,8 +110,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("--broker is not a ws:// or wss:// URI", file=sys.stderr)
         return 2
 
+    settings = Settings()
     try:
-        rules_file = RulesFile.load(args.rules)
+        rules = build_rules(RulesFile.load(args.rules), settings)
     except (RulesError, OSError) as exc:
         print(f"streamcast-watch: {exc}", file=sys.stderr)
         return 2
@@ -119,7 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        asyncio.run(alert(rules_file, args.broker, Settings()))
+        asyncio.run(alert(rules, args.broker, settings))
     except KeyboardInterrupt:
         return 0
 

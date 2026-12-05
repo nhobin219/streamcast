@@ -13,8 +13,8 @@ from streamcast_watch import names
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.config import Settings
 from streamcast_watch.notify import LogNotifier, Notice, NotifyFailed
-from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold
-from streamcast_watch.window import Point, Series, Window, project
+from streamcast_watch.rules import Finding, Match, Rule, Stale, Threshold, Verdict
+from streamcast_watch.window import Newest, Point, Series, Watched, Window, project
 
 T0 = 1_800_000_000.0
 MINUTE = 60.0
@@ -49,8 +49,16 @@ class View:
         return "m: live"
 
 
-def window() -> Window:
-    return Window(keep=lambda _s: True, horizon=3600.0, max_points=1000, started=T0)
+def window(*rules: Rule, settings: Settings = Settings()) -> Window:  # noqa: B008
+    """A window holding `rules`' evidence, from a seed at EARLIEST."""
+    w = Window(
+        [Watched(r.name, r.match, r.evidence(settings)) for r in rules],
+        max_skew=settings.max_skew,
+        max_lag=settings.max_lag,
+        started=T0,
+    )
+    w.new_epoch(seeded=False)
+    return w
 
 
 def alerter(
@@ -78,9 +86,10 @@ def stale(**kwargs: Any) -> Stale:  # noqa: ANN401
 
 
 async def test_alarm_once_ok_once():
-    w = window()
+    rule = stale()
+    w = window(rule)
     notifier = Recording()
-    a = alerter(stale(), w, notifier)
+    a = alerter(rule, w, notifier)
     now = T0
     # Beating every 15 s for 2 minutes, then silent for 10, then back.
     for _ in range(8):
@@ -108,37 +117,40 @@ async def test_alarm_once_ok_once():
 
 
 class Scripted(Rule):
-    """Holds except for the moments `clear` says."""
+    """Reads the verdict `verdict(now)` says, whatever the window holds."""
 
     OPTIONS = frozenset()
 
-    def __init__(self, clear: Any, **shared: Any) -> None:  # noqa: ANN401
+    def __init__(self, verdict: Any, **shared: Any) -> None:  # noqa: ANN401
         super().__init__(**shared)
-        self.clear = clear
+        self.verdict = verdict
 
-    @property
-    def horizon(self) -> float:
-        return MINUTE
+    def evidence(self, settings: Settings) -> Newest:
+        return Newest()
 
     @classmethod
     def options(cls, raw: Any) -> dict[str, Any]:  # noqa: ANN401
         return {}
 
     def holds(self, window: Window, now: float) -> Finding:
-        return Finding(not self.clear(now))
+        verdict = self.verdict(now)
+        if isinstance(verdict, bool):
+            verdict = Verdict.OK if verdict else Verdict.BREACH
+
+        return Finding(verdict, reasons=("a scripted cause",))
 
 
 async def test_keep_firing_for_damps_backoff():
     """2026-12-04's pattern: a pod Ready for 10 s every 5 minutes between
     back-offs. One ALARM, and no OK while it keeps coming back."""
     rule = Scripted(
-        clear=lambda now: (now - T0) % 300 < 10,
+        verdict=lambda now: (now - T0) % 300 < 10,
         name="NotServing",
         stream="m",
         match=Match(name=names.SERVING),
     )
     notifier = Recording()
-    a = alerter(rule, window(), notifier)
+    a = alerter(rule, window(rule), notifier)
     now = T0 + 10
     while now < T0 + 1800:
         await a.tick(now)
@@ -149,10 +161,11 @@ async def test_keep_firing_for_damps_backoff():
 
 
 async def test_failed_send_is_retried_not_lost():
-    w = window()
+    rule = stale()
+    w = window(rule)
     notifier = Recording(failures=4)
     beats = Beats()
-    a = alerter(stale(), w, notifier, beats)
+    a = alerter(rule, w, notifier, beats)
     now = T0
     await a.tick(now)
     assert beats.at == [T0]
@@ -178,14 +191,14 @@ async def test_failed_send_is_retried_not_lost():
 async def test_flapping_while_undeliverable_collapses():
     """ALARM, OK, ALARM while delivery is down is one ALARM: what holds."""
     rule = Scripted(
-        clear=lambda now: T0 + 100 <= now < T0 + 200,
+        verdict=lambda now: T0 + 100 <= now < T0 + 200,
         name="Flap",
         stream="m",
         match=Match(name=names.SERVING),
         keep_firing_for=0.0,
     )
     notifier = Recording(failures=10**6)
-    a = alerter(rule, window(), notifier)
+    a = alerter(rule, window(rule), notifier)
     for now in (T0, T0 + 100, T0 + 200):
         await a.tick(now)
 
@@ -208,8 +221,6 @@ async def test_a_notice_prints_only_identifying_attributes(caplog):
             "private.note": {"string_value": sentinel},
         },
     }
-    w = window()
-    w.add(project(int((T0 + 80) * 1e6), row), T0 + 80)
     rule = Threshold(
         name="Down",
         stream="m",
@@ -222,6 +233,8 @@ async def test_a_notice_prints_only_identifying_attributes(caplog):
         of=1,
         says="It is down.",
     )
+    w = window(rule)
+    w.add(project(int((T0 + 80) * 1e6), row), T0 + 80)
     a = Alerter([rule], {"m": w}, {"m": View()}, LogNotifier(), Beats(), Settings())
     with caplog.at_level(logging.INFO):
         await a.tick(T0 + 100)
@@ -232,3 +245,153 @@ async def test_a_notice_prints_only_identifying_attributes(caplog):
         assert sentinel not in f"{record.getMessage()} {record.args} {record.exc_text}"
 
     assert "target{watch.target=sortie-broker}" in notices[0]
+
+
+# -- the third verdict ---------------------------------------------------------------
+
+
+def scripted(verdict: Any, **kwargs: Any) -> Scripted:  # noqa: ANN401
+    return Scripted(
+        verdict=verdict,
+        name="NotServing",
+        stream="m",
+        match=Match(name=names.SERVING),
+        **kwargs,
+    )
+
+
+def subjects(notifier: Recording, state: str | None = None) -> list[str]:
+    return [n.subject for n in notifier.sent if state is None or n.state == state]
+
+
+async def test_firing_rule_holds_through_unknown():
+    """FIRING, then twenty minutes in which the rule cannot be evaluated:
+    no OK is sent and the rule stays firing. Then `keep_firing_for` of OK
+    clears it with one OK. Falsified by treating UNKNOWN as OK: the OK went
+    out five minutes into the twenty."""
+
+    def verdict(now: float) -> Verdict:
+        if now < T0 + 60:
+            return Verdict.BREACH
+
+        return Verdict.UNKNOWN if now < T0 + 60 + 1200 else Verdict.OK
+
+    rule = scripted(verdict)
+    notifier = Recording()
+    a = alerter(rule, window(rule), notifier)
+    now = T0
+    while now < T0 + 60 + 1200:
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier, "OK") == []
+    assert a.firing("NotServing")
+
+    cleared = now + rule.keep_firing_for
+    while now < cleared + 60:
+        await a.tick(now)
+        assert a.firing("NotServing") == (now < cleared)
+        now += 15
+
+    assert subjects(notifier, "ALARM") == ["[ALARM] NotServing"]
+    assert subjects(notifier, "OK") == ["[OK] NotServing"]
+
+
+async def test_unknown_breaks_the_clear_timer():
+    """FIRING, then four minutes of OK, one UNKNOWN, four more of OK: the
+    clear timer starts again after the UNKNOWN, so no OK. Five unbroken
+    minutes after it, one OK. Falsified by leaving the timer running
+    through UNKNOWN: the OK went out at 5 minutes."""
+    unknown_at = T0 + 15 + 240
+
+    def verdict(now: float) -> Verdict:
+        if now < T0 + 15:
+            return Verdict.BREACH
+
+        return Verdict.UNKNOWN if now == unknown_at else Verdict.OK
+
+    rule = scripted(verdict)
+    notifier = Recording()
+    a = alerter(rule, window(rule), notifier)
+    now = T0
+    while now <= unknown_at + 240:
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier) == ["[ALARM] NotServing"]
+    while now < unknown_at + 15 + rule.keep_firing_for:
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier) == ["[ALARM] NotServing"]
+    await a.tick(now)
+    assert subjects(notifier) == ["[ALARM] NotServing", "[OK] NotServing"]
+
+
+async def test_sustained_unknown_notifies_once_and_recovers():
+    """A real `Threshold` on a stream that goes quiet. `unknown_after − 1`
+    UNKNOWN evaluations send nothing; the `unknown_after`-th sends one
+    [UNKNOWN] through the notifier, naming the cause (no row for so long)
+    and the rule, and no attribute but the identifying ones. Forty more
+    send nothing. Rows return: the first definite verdict sends one
+    [EVALUABLE], and forty more send nothing. Falsified by never notifying
+    (no [UNKNOWN]) and by notifying on every UNKNOWN evaluation (59 of
+    them)."""
+    settings = Settings()
+    rule = Threshold(
+        name="Down",
+        stream="m",
+        match=Match(name="target"),
+        reduce="max",
+        op="below",
+        value=1.0,
+        period=MINUTE,
+        points=1,
+        of=1,
+    )
+    w = window(rule)
+    notifier = Recording()
+    a = Alerter([rule], {"m": w}, {"m": View()}, notifier, Beats(), settings)
+    sentinel = "ATTRIBUTE_SENTINEL"
+    pod = Series(
+        "target",
+        None,
+        ((names.POD_NAME, "broker-0"), ("private.note", sentinel)),
+    )
+
+    def beat(now: float) -> None:
+        w.add(Point(now, now, pod, 2), now)
+
+    unknown = 0
+    now = T0
+    # Rows every 15 s for ten minutes, then none: UNKNOWN once `high` trails
+    # `now` by more than `max_lag`.
+    while unknown < settings.unknown_after + 40:
+        if now < T0 + 600:
+            beat(now)
+
+        if rule.holds(w, now).verdict is Verdict.UNKNOWN and now > T0 + 600:
+            unknown += 1
+
+        await a.tick(now)
+        if unknown == settings.unknown_after - 1:
+            assert subjects(notifier) == []
+
+        if unknown == settings.unknown_after:
+            assert subjects(notifier) == ["[UNKNOWN] Down"]
+
+        now += 15
+
+    assert subjects(notifier) == ["[UNKNOWN] Down"]
+    body = notifier.sent[0].body
+    assert "Down could not be evaluated" in body
+    assert "no row for" in body
+
+    for _ in range(41):
+        beat(now)
+        await a.tick(now)
+        now += 15
+
+    assert subjects(notifier) == ["[UNKNOWN] Down", "[EVALUABLE] Down"]
+    assert all(sentinel not in n.body for n in notifier.sent)
+    assert not a.firing("Down")

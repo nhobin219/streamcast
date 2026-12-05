@@ -27,14 +27,18 @@ from streamcast_client._protocol import (
     parse_subscribe,
 )
 from streamcast_watch import names
+from streamcast_watch.config import Settings
 from streamcast_watch.otel import METRICS_SCHEMA
+from streamcast_watch.window import Watched, Window
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.typing import Subprotocol
 
 import streamcast
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+
+    from streamcast_watch.rules import Rule
 
 STREAM = "metrics"
 
@@ -58,6 +62,36 @@ def heartbeat(n: int, *, at_ns: int | None = None) -> dict[str, object]:
         "type": "gauge",
         "value_int": n,
     }
+
+
+class Recorded(Window):
+    """A window that also records each heartbeat it is offered, in order, and
+    each epoch it is told of: what a follower delivered, for a test to read.
+    The window itself keeps reductions, never rows."""
+
+    def __init__(
+        self, rules: Sequence[Rule] = (), *, started: float = 0.0, **settings: float
+    ) -> None:
+        bounds = Settings(**settings)  # ty: ignore[invalid-argument-type]
+        super().__init__(
+            [Watched(r.name, r.match, r.evidence(bounds)) for r in rules],
+            max_skew=bounds.max_skew,
+            max_lag=bounds.max_lag,
+            started=started,
+        )
+        self.values: list[object] = []
+        self.epochs: list[bool] = []
+
+    def new_epoch(self, *, seeded: bool) -> None:
+        self.epochs.append(seeded)
+        super().new_epoch(seeded=seeded)
+
+    def offer(self, ts: int | None, row: Mapping[str, Any], now: float) -> bool:
+        kept = super().offer(ts, row, now)
+        if row.get("name") == names.HEARTBEAT:
+            self.values.append(row.get("value_int"))
+
+        return kept
 
 
 class Broker:

@@ -328,9 +328,10 @@ client/src/streamcast_client/
 watch/src/streamcast_watch/
     otel.py         the OTel metrics schema's one home; examples/otel imports it
     names.py        the metric names the watch publishes; not an allow-list for rules
-    window.py       Window — a stream's points in memory, bounded in time and count
+    window.py       Window — each rule's evidence of a stream (Newest, per-series
+                    Buckets), bounded, and the stream's Coverage in observation time
     follow.py       Follower — bounded replay, then live, resume after a drop
-    rules.py        Rule, Stale, Threshold, Match, Finding, and the kind registry
+    rules.py        Rule, Stale, Threshold, Match, Verdict, Finding, the kind registry
     config.py       the rules file checked into frozen definitions, Settings,
                     and build_rules, the one factory
     alerter.py      Alerter — evaluation, per-rule state, pending notices

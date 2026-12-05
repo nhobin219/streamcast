@@ -1,60 +1,66 @@
-"""`Window`: what the alerter remembers of a stream, in memory and bounded.
+"""`Window`: what the alerter knows of a stream, in memory and bounded.
 
-**A cache, never a copy.** The stream is the only store; this holds a
-projection of the rows a rule matches, for as long as the longest rule looks
-back, and is rebuilt from the stream's bounded replay on every start. Nothing
-is written to disk, so a restarted alerter has nothing to reconcile and
-nothing to clean up.
+**A cache, never a copy.** The stream is the only store. A window holds, for
+each rule on its stream, the reduction that rule reads — never a row — and is
+rebuilt from the stream's bounded replay on every start. Nothing is written to
+disk, so a restarted alerter has nothing to reconcile and nothing to clean up.
 
-**A projection, not the row.** A decoded metric row is about 3.5 KB in Python
-(20,000 rows measured at about 70 MiB), and a rule needs four things from it:
-when the broker took it, when it was observed, which series it belongs to and
-its number. A `Point` is those four, about 200 bytes. A row no rule matches is
-dropped as it arrives.
+**Evidence per rule, not per stream.** Each rule declares what it keeps
+(`Rule.evidence()`), and a row reaches only the evidence of the rules that
+match it; a row no rule matches is dropped as it arrives. So no rule's traffic
+can touch another rule's evidence, and nothing is ever evicted to make room:
 
-**Two bounds, and the first to bite wins, whatever order rows arrive in.**
-Points are held in a heap keyed by the broker's `streamcast_ts`, so the oldest
-is always the next to go: at every `add` and `trim`, every point older than
-`horizon` goes, and past `max_points` the oldest goes regardless of age. A
-re-seeded replay (a refused resume, a recreated stream) delivers rows older
-than ones already here, and a deque trimmed from its front would keep those
-behind a newer point for as long as it stayed; the heap does not. A row that
-is already older than the horizon when it arrives is never stored, and the
-first such row is logged once: every start replays `replay_rows` offsets,
-most of them past the horizon, so this is ordinary and one line says so.
+* `Newest` (`Stale`) is one number, the newest matching
+  `min(streamcast_ts, receipt)`. Clamped to receipt, so a broker clock that
+  runs ahead can never make a heartbeat look fresher than its arrival.
+* `Buckets` (`Threshold`) is, per series, a ring of `period`-aligned buckets
+  keyed by `time_unix_nano`, each holding `min`, `max` and `last` (the value
+  at the greatest observation time). Those three are idempotent and
+  independent of arrival order, so a re-seed's duplicates and an
+  out-of-order replay cannot change them; `count` and `first` are not kept,
+  because nothing reads them and `count` is not idempotent. Memory is
+  `max_series` × the ring, whatever arrives.
 
-**What the window no longer holds is recorded, so a rule can tell a gap from
-a quiet stream.** Two things leave the window short of what the stream says:
+**Completeness is tracked on the observation clock** (`Coverage`), between a
+`low` and a `high` edge derived from the broker's `streamcast_ts`, with
+`max_skew` (S) counted twice: once for the publisher against the broker, once
+for a broker clock step. Every delivered row carries both stamps, so the
+bound is checked on every row rather than assumed (`Window.add`); a row that
+fails it is a clock fault, which is not counted and leaves the rules it
+reaches unable to decide for one ring span.
 
-* a point removed — by the size cap, or by the time bound when its
-  `time_unix_nano` is still inside the horizon (a publisher's clock ahead of
-  the broker's) — and
-* the rows before a seeded replay, which were never asked for.
-
-`lost_through` is the latest `time_unix_nano` either can have hidden. It is
-one number rather than a list of gaps, so it is bounded by construction, and
-it is conservative: it says "something at or before this time may be
-missing", never which series. It clears once it falls past the horizon,
-where no rule looks. `live` says the follower is past its replay's end and
-connected, so rows arrive as the broker takes them. `Threshold` reads both
-and withholds a verdict a partial window could have made true; see
-`rules.Threshold`.
+* `high = max_at − 2S`, `max_at` being the greatest `streamcast_ts`
+  delivered in this epoch. Delivery is gapless in offset order (`Follower`),
+  so an undelivered row has a higher offset, hence a stamp at least
+  `max_at − S` (the step check), hence an observation time at least
+  `max_at − 2S`. Every row observed before `high` has been delivered.
+* `low` covers the rows below a seed, which are never seen: `+∞` before the
+  epoch's first row, then that row's `streamcast_ts + 2S`, and `−∞` when the
+  seed is `EARLIEST`. A row below the seed has a stamp at most the first
+  row's plus S — the one relation S bounds that cannot be checked, because
+  those rows are never delivered — and an observation time at most S later.
 """
 
 from __future__ import annotations
 
-import heapq
-import itertools
+import hashlib
 import logging
+import math
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from streamcast_watch import names, otel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 log = logging.getLogger(__name__)
+
+LABEL_MAX: Final = 256
+"""Characters a series' label may take in a notice or a log line. Identity
+attributes are the publisher's values, of any length; a notice names a series,
+it does not reproduce whatever was sent."""
 
 
 class NotAMetricRow(ValueError):
@@ -90,13 +96,23 @@ class Series:
 
         return None
 
+    def key(self) -> bytes:
+        """A 16-byte digest of the full identity: what `Buckets` keys a series
+        by, so a series' own attributes are not held beside its numbers."""
+        text = repr((self.name, self.service, self.attributes))
+        return hashlib.blake2b(
+            text.encode("utf-8", "surrogatepass"), digest_size=16
+        ).digest()
+
     def label(self) -> str:
         """For a notice: the name and its identifying attributes
-        (`names.IDENTITY`), never another attribute's value."""
+        (`names.IDENTITY`), never another attribute's value, and at most
+        `LABEL_MAX` characters."""
         inner = ", ".join(
             f"{key}={value}" for key, value in self.attributes if key in names.IDENTITY
         )
-        return f"{self.name}{{{inner}}}"
+        label = f"{self.name}{{{inner}}}"
+        return label if len(label) <= LABEL_MAX else label[: LABEL_MAX - 1] + "…"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,94 +168,336 @@ def project(ts: int, row: Mapping[str, Any]) -> Point:
     return point
 
 
-class Window:
-    """The points the rules on one stream can see."""
+# -- evidence: what one rule keeps ---------------------------------------------------
+
+
+class Evidence(ABC):
+    """What one rule keeps of its stream, fed by the `Window`."""
+
+    @abstractmethod
+    def add(self, point: Point, now: float) -> None:
+        """A matching row within the clock bound, received at `now`."""
+
+    @abstractmethod
+    def fault(self, point: Point | None, now: float) -> bool:
+        """A row beyond the clock bound: `point` when this rule matches it,
+        None for a broker clock step, which reaches every rule on the stream.
+        True when it starts a fault episode for this rule."""
+
+    def trim(self, now: float) -> None:  # noqa: B027
+        """Drop what no evaluation at or after `now` reads."""
+
+
+class Newest(Evidence):
+    """`Stale`'s evidence: one number, the newest matching
+    `min(streamcast_ts, receipt)`.
+
+    A faulty row still counts, clamped like any other: its receipt is a fact
+    of this process, and a stale verdict only needs a lower bound on the
+    newest row.
+    """
+
+    def __init__(self) -> None:
+        self.at: float | None = None
+
+    def add(self, point: Point, now: float) -> None:
+        self._note(min(point.at, now))
+
+    def fault(self, point: Point | None, now: float) -> bool:
+        if point is not None:
+            self._note(min(point.at, now))
+
+        return False
+
+    def _note(self, at: float) -> None:
+        if self.at is None or at > self.at:
+            self.at = at
+
+
+@dataclass(slots=True)
+class Summary:
+    """One series' rows in one bucket: `min`, `max`, and `last`, the value at
+    the greatest observation time. Two values observed at the same instant
+    keep the larger as `last`, so the summary depends on which rows arrived,
+    never on their order or how often."""
+
+    low: float
+    high: float
+    last: float
+    last_observed: float
+
+    def merge(self, value: float, observed: float) -> None:
+        self.low = min(self.low, value)
+        self.high = max(self.high, value)
+        if observed > self.last_observed or (
+            observed == self.last_observed and value > self.last
+        ):
+            self.last = value
+            self.last_observed = observed
+
+
+@dataclass(slots=True)
+class Held:
+    """A series a `Buckets` holds: its label for notices, and its buckets by
+    index (`floor(time_unix_nano / period)`)."""
+
+    label: str
+    buckets: dict[int, Summary]
+
+
+class Buckets(Evidence):
+    """`Threshold`'s evidence: per series, a ring of `period`-aligned buckets.
+
+    **The ring** is `ring` bucket indexes ending with the highest a row within
+    the clock bound can reach, `floor((now + 2S) / period)`. It moves forward
+    with `now` and never back (`floor` only rises), and a bucket below it is
+    pruned by its index, whatever order rows arrived in. A row whose bucket is
+    already below the ring is dropped as it arrives: no interval a verdict
+    reads can hold it. A bucket below the ring is unknown to every verdict.
+
+    **The series cap**, `max_series`: a new series past it is refused, held
+    series are untouched, and the bucket the refused row belonged to is
+    marked, so a verdict that a missing series could flip cannot be decided
+    on it. A refusal is logged once per episode (while any mark is in the
+    ring). A series retires when its last bucket leaves the ring.
+
+    **A clock fault** leaves the rule unable to decide for one ring span from
+    the moment it was received (`faulted`).
+    """
 
     def __init__(
         self,
-        keep: Callable[[Series], bool],
-        horizon: float,
-        max_points: int,
+        *,
+        rule: str,
+        period: float,
+        ring: int,
+        max_series: int,
+        max_skew: float,
+    ) -> None:
+        self.rule = rule
+        self.period = period
+        self.ring = ring
+        self.max_series = max_series
+        self.max_skew = max_skew
+        self.floor: int | None = None
+        """The lowest bucket index the ring holds; None before any `trim`."""
+
+        self.marks: set[int] = set()
+        """Bucket indexes a refused series had a row in."""
+
+        self.fault_until: float | None = None
+        self._series: dict[bytes, Held] = {}
+        self._warned_cap = False
+
+    @property
+    def span(self) -> float:
+        """The ring's length in seconds: how long a clock fault lasts."""
+        return self.ring * self.period
+
+    def __len__(self) -> int:
+        """Summaries held, across every series."""
+        return sum(len(held.buckets) for held in self._series.values())
+
+    def series(self) -> list[Held]:
+        return list(self._series.values())
+
+    def summaries(self) -> dict[tuple[str, int], Summary]:
+        """Every summary held, by series label and bucket index: for a notice
+        and a test, never for a verdict, which reads `series()`."""
+        return {
+            (held.label, k): summary
+            for held in self._series.values()
+            for k, summary in held.buckets.items()
+        }
+
+    def faulted(self, now: float) -> bool:
+        return self.fault_until is not None and now < self.fault_until
+
+    def held(self, k: int) -> bool:
+        """Whether bucket `k` is inside the ring."""
+        return self.floor is None or k >= self.floor
+
+    def index(self, observed: float) -> int:
+        return math.floor(observed / self.period)
+
+    # -- feeding ------------------------------------------------------------------
+
+    def add(self, point: Point, now: float) -> None:
+        if point.value is None:
+            return  # a histogram or an empty point: no number to reduce
+
+        self.trim(now)
+        k = self.index(point.observed)
+        if not self.held(k):
+            return
+
+        key = point.series.key()
+        held = self._series.get(key)
+        if held is None:
+            if len(self._series) >= self.max_series:
+                self._refuse(point, k)
+                return
+
+            held = Held(point.series.label(), {})
+            self._series[key] = held
+
+        summary = held.buckets.get(k)
+        if summary is None:
+            held.buckets[k] = Summary(
+                point.value, point.value, point.value, point.observed
+            )
+        else:
+            summary.merge(point.value, point.observed)
+
+    def fault(self, point: Point | None, now: float) -> bool:
+        new = not self.faulted(now)
+        until = now + self.span
+        if self.fault_until is None or until > self.fault_until:
+            self.fault_until = until
+
+        return new
+
+    def _refuse(self, point: Point, k: int) -> None:
+        if not self.marks and not self._warned_cap:
+            log.warning(
+                "%s: refusing a new series, %s: %d series held, max_series; "
+                "the intervals it had rows in cannot be decided while they "
+                "are in the ring; logged once while any is",
+                self.rule,
+                point.series.label(),
+                self.max_series,
+            )
+            self._warned_cap = True
+
+        self.marks.add(k)
+
+    def trim(self, now: float) -> None:
+        floor = math.floor((now + 2 * self.max_skew) / self.period) - self.ring + 1
+        if self.floor is not None and floor <= self.floor:
+            return
+
+        self.floor = floor
+        for key, held in list(self._series.items()):
+            for k in [k for k in held.buckets if k < floor]:
+                del held.buckets[k]
+
+            if not held.buckets:
+                del self._series[key]  # retired: no bucket left in the ring
+
+        self.marks = {k for k in self.marks if k >= floor}
+        if not self.marks:
+            self._warned_cap = False
+
+
+# -- coverage: what delivery says, per stream ----------------------------------------
+
+
+class Coverage:
+    """A stream's delivery in observation time, in four numbers: `epoch`,
+    `low`, `max_at`, and `high` derived from it. A row observed after `low`
+    and before `high` has been delivered, if every clock is within S."""
+
+    def __init__(self, max_skew: float, max_lag: float) -> None:
+        self.max_skew = max_skew
+        self.max_lag = max_lag
+        self.epoch = 0
+        self.low = math.inf
+        """Before any seed is accepted nothing is known, so nothing is
+        complete: the same state as a seed whose first row has not come."""
+
+        self.max_at: float | None = None
+
+    @property
+    def high(self) -> float:
+        if self.max_at is None:
+            return -math.inf
+
+        return self.max_at - 2 * self.max_skew
+
+    def settled(self, now: float) -> bool:
+        """Whether `high` is within `max_lag` of `now`: a rule may read OK."""
+        return now - self.high <= self.max_lag
+
+    def new_epoch(self, *, seeded: bool) -> None:
+        """A subscription began at a seed rather than a resume. `seeded` when
+        rows below it may exist and will never be delivered."""
+        self.epoch += 1
+        self.low = math.inf if seeded else -math.inf
+        self.max_at = None
+
+    def delivered(self, at: float, *, trusted: bool) -> None:
+        """A row taken at `at` was delivered. Its stamp bounds the rows below
+        the seed if it is the epoch's first, and moves `high` only if the
+        broker's clock passed both broker checks on it."""
+        if self.low == math.inf:
+            self.low = at + 2 * self.max_skew
+
+        if trusted and (self.max_at is None or at > self.max_at):
+            self.max_at = at
+
+
+@dataclass(frozen=True, slots=True)
+class Watched:
+    """One rule as its window sees it: its name, what it matches, and what it
+    keeps."""
+
+    rule: str
+    match: Callable[[Series], bool]
+    evidence: Evidence
+
+
+class Window:
+    """One stream's coverage, and the evidence of every rule on it."""
+
+    def __init__(
+        self,
+        watched: Sequence[Watched],
+        *,
+        max_skew: float,
+        max_lag: float,
         started: float,
     ) -> None:
-        if horizon <= 0 or max_points < 1:
-            msg = f"a window needs a horizon > 0 and max_points >= 1, not {horizon}, {max_points}"
+        if max_skew < 0 or max_lag <= 0:
+            msg = "a window needs max_skew >= 0 and max_lag > 0"
             raise ValueError(msg)
 
-        self.horizon = horizon
-        self.max_points = max_points
+        self.max_skew = max_skew
         self.started = started
         """When this window began watching: the process start, in practice.
         Nothing can have arrived before it, so `Stale` ages from it until a
         row does, and a window that never receives one reads as stale."""
-        self._keep = keep
-        # (streamcast_ts, arrival, point): the arrival number breaks ties, so
-        # two points taken in one microsecond never compare as Points.
-        self._heap: list[tuple[float, int, Point]] = []
-        self._arrivals = itertools.count()
-        self._lost_through: float | None = None
-        self._live = False
-        self._boundary = False
-        """A seeded replay began and its first row has not come yet."""
-        self._warned_size = False
+        self.coverage = Coverage(max_skew, max_lag)
+        self.live = False
+        """Whether the follower is connected and past its replay's end. For
+        `Follower.describe` only: no verdict reads it; `coverage` is what a
+        verdict trusts."""
+        self._watched = tuple(watched)
+        self._evidence = {w.rule: w.evidence for w in self._watched}
         self._warned_unstamped = False
-        self._warned_expired = False
 
-    def __len__(self) -> int:
-        return len(self._heap)
+    def evidence(self, rule: str) -> Evidence:
+        return self._evidence[rule]
 
-    # -- what the follower says about delivery ------------------------------------
+    def new_epoch(self, *, seeded: bool) -> None:
+        """The follower's subscription at a new seed was accepted
+        (`Coverage.new_epoch`). A resume after a drop is gapless, says
+        nothing, and keeps the epoch."""
+        self.coverage.new_epoch(seeded=seeded)
 
-    @property
-    def live(self) -> bool:
-        """Whether every row the broker has taken is here or on its way: the
-        follower is connected and past its replay's end."""
-        return self._live
+    def trim(self, now: float) -> None:
+        for w in self._watched:
+            w.evidence.trim(now)
 
-    @property
-    def lost_through(self) -> float | None:
-        """The latest `time_unix_nano` a missing row can have, or None when
-        nothing inside the horizon is missing."""
-        return self._lost_through
-
-    def replaying(self, *, seeded: bool) -> None:
-        """A subscription was accepted and its replay begins.
-
-        `seeded` when it starts at a seed above the stream's earliest offset,
-        so rows below it exist and were never asked for. Their
-        `streamcast_ts` is at most that of the first row the replay delivers
-        (offsets and stamps rise together), and they were observed before the
-        broker took them, so that first row's time bounds them (`add`).
-        """
-        self._live = False
-        self._boundary = self._boundary or seeded
-
-    def caught_up(self, now: float) -> None:
-        """The replay is over; rows now arrive as the broker takes them.
-
-        A seeded replay that delivered nothing still hid the rows below its
-        seed, taken at any time up to now.
-        """
-        if self._boundary:
-            self._lose(now, now)
-            self._boundary = False
-
-        self._live = True
-
-    def interrupted(self) -> None:
-        """The connection ended: rows the broker takes from here wait for
-        the resume."""
-        self._live = False
-
-    # -- points ----------------------------------------------------------------
+    # -- rows ---------------------------------------------------------------------
 
     def offer(self, ts: int | None, row: Mapping[str, Any], now: float) -> bool:
-        """Keep `row` if a rule matches it; True when it was kept.
+        """Take a delivered row received at `now`; True when a rule matched it.
 
         A row without `streamcast_ts` (a stream on a log that predates the
-        column) is dropped: its age is unknown, and taking the clock at
-        receipt instead would make a replayed hour-old heartbeat look fresh,
-        which is the one thing a staleness rule must never be told.
+        column) is dropped and moves no coverage: its age is unknown, and
+        taking the clock at receipt instead would make a replayed hour-old
+        heartbeat look fresh, which is the one thing a staleness rule must
+        never be told.
 
         Raises `NotAMetricRow` for a row that is not one.
         """
@@ -250,81 +508,66 @@ class Window:
 
             return False
 
-        point = project(ts, row)
-        if not self._keep(point.series):
-            return False
+        return self.add(project(ts, row), now)
 
-        self.add(point, now)
-        return True
+    def add(self, point: Point, now: float) -> bool:
+        """Check `point` against the clock bound, move the coverage, and hand
+        it to every rule that matches it. True when one did.
 
-    def add(self, point: Point, now: float) -> None:
-        self.trim(now)
-        if self._boundary:
-            self._lose(point.at, now)
-            self._boundary = False
+        Three checks, each against S:
 
-        if point.at < now - self.horizon:
-            if not self._warned_expired:
-                log.info(
-                    "dropping rows taken more than %ss ago as they arrive; "
-                    "a replay reaching past the window's horizon does this",
-                    f"{self.horizon:g}",
-                )
-                self._warned_expired = True
+        * `|time_unix_nano − streamcast_ts| ≤ S`, the publisher against the
+          broker;
+        * `streamcast_ts ≤ receipt + S`, the broker not ahead of this process;
+        * `streamcast_ts ≥ max_at − S`, no broker clock step back beyond S
+          within the epoch.
 
-            self._lose(point.observed, now)
-            return
-
-        heapq.heappush(self._heap, (point.at, next(self._arrivals), point))
-        while len(self._heap) > self.max_points:
-            _, _, dropped = heapq.heappop(self._heap)
-            self._lose(dropped.observed, now)
-            if not self._warned_size and dropped.at >= now - self.horizon:
-                log.warning(
-                    "window full at %d points: evicting inside the %ss horizon, "
-                    "so rules see fewer intervals than they ask for",
-                    self.max_points,
-                    f"{self.horizon:g}",
-                )
-                self._warned_size = True
-
-    def trim(self, now: float) -> None:
-        """Drop every point the horizon no longer covers, oldest first."""
-        floor = now - self.horizon
-        while self._heap and self._heap[0][0] < floor:
-            _, _, dropped = heapq.heappop(self._heap)
-            self._lose(dropped.observed, now)
-
-        if self._lost_through is not None and self._lost_through <= floor:
-            self._lost_through = None
-
-    def _lose(self, observed: float, now: float) -> None:
-        """Record that rows observed up to `observed` may be missing; nothing
-        is recorded for a time past the horizon, where no rule looks."""
-        if observed > now - self.horizon and (
-            self._lost_through is None or observed > self._lost_through
-        ):
-            self._lost_through = observed
-
-    def points(self, match: Callable[[Series], bool]) -> Iterator[Point]:
-        """The points whose series `match` takes, oldest `streamcast_ts` first."""
-        return (
-            point
-            for _, _, point in sorted(self._heap, key=lambda entry: entry[:2])
-            if match(point.series)
-        )
-
-    def newest(self, match: Callable[[Series], bool]) -> Point | None:
-        """The point `match` takes with the latest `streamcast_ts`.
-
-        By time, not by arrival: a re-seeded replay (a refused resume, a
-        recreated stream) appends rows older than ones already here, and
-        the last to arrive is then not the newest. A staleness rule told the
-        older one would fire on a stream that is fresh.
+        A row that fails one is not reduced, and every `Buckets` it matches
+        cannot decide for one ring span; a step back reaches every rule on
+        the stream, because it says the broker's clock, not one publisher's,
+        broke the bound `high` rests on. A row failing a broker check moves
+        no `max_at`. A row failing only the publisher check still does: its
+        broker stamp is within bound, and `high` reads only that.
         """
-        newest: Point | None = None
-        for _, _, point in self._heap:
-            if match(point.series) and (newest is None or point.at > newest.at):
-                newest = point
+        skew = self.max_skew
+        cov = self.coverage
+        checks = []
+        if abs(point.observed - point.at) > skew:
+            checks.append(f"observed - taken = {point.observed - point.at:+.3f}s")
 
-        return newest
+        if point.at > now + skew:
+            checks.append(f"taken - received = {point.at - now:+.3f}s")
+
+        stepped = cov.max_at is not None and point.at < cov.max_at - skew
+        if stepped:
+            assert cov.max_at is not None
+            checks.append(f"taken - newest taken = {point.at - cov.max_at:+.3f}s")
+
+        cov.delivered(point.at, trusted=point.at <= now + skew and not stepped)
+
+        kept = False
+        started: list[Buckets] = []
+        for w in self._watched:
+            matched = w.match(point.series)
+            kept = kept or matched
+            if checks and (matched or stepped):
+                if w.evidence.fault(point if matched else None, now) and isinstance(
+                    w.evidence, Buckets
+                ):
+                    started.append(w.evidence)
+            elif matched:
+                w.evidence.add(point, now)
+
+        if started:
+            log.warning(
+                "clock fault on %s: %s, beyond max_skew %gs; the row is not "
+                "counted, and %s cannot be decided for %s; logged once per "
+                "episode",
+                point.series.label(),
+                ", ".join(checks),
+                skew,
+                ", ".join(b.rule for b in started),
+                ", ".join(f"{b.span:g}s" for b in started),
+            )
+
+        return kept

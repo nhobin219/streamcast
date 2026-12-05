@@ -1,8 +1,10 @@
 """Alert on rules over streamcast streams, from a bounded cache in memory.
 
 A real-time subscriber: each `Follower` replays a bounded window of a stream
-and follows it live into a `Window`, and the `Alerter` evaluates every `Rule`
-against those windows and sends one notice per state change through a
+and follows it live into a `Window`, which keeps each rule's own reduction of
+the rows it matches (`Newest`, `Buckets`) and what delivery covers
+(`Coverage`). The `Alerter` evaluates every `Rule` against those windows —
+BREACH, OK or UNKNOWN — and sends one notice per state change through a
 `Notifier`. The stream is the only store; nothing here is written to disk.
 """
 
@@ -28,9 +30,19 @@ from streamcast_watch.rules import (
     Rule,
     Stale,
     Threshold,
+    Verdict,
     register,
 )
-from streamcast_watch.window import Point, Series, Window
+from streamcast_watch.window import (
+    Buckets,
+    Coverage,
+    Evidence,
+    Newest,
+    Point,
+    Series,
+    Watched,
+    Window,
+)
 
 try:
     __version__ = version("streamcast-watch")
@@ -39,6 +51,9 @@ except PackageNotFoundError:  # a source tree that was never installed
 
 __all__ = [
     "Alerter",
+    "Buckets",
+    "Coverage",
+    "Evidence",
     "Finding",
     "Follower",
     "KINDS",
@@ -46,6 +61,7 @@ __all__ = [
     "LogNotifier",
     "METRICS_SCHEMA",
     "Match",
+    "Newest",
     "NoLiveness",
     "Notice",
     "Notifier",
@@ -58,6 +74,8 @@ __all__ = [
     "Settings",
     "Stale",
     "Threshold",
+    "Verdict",
+    "Watched",
     "Window",
     "build_rules",
     "build_windows",

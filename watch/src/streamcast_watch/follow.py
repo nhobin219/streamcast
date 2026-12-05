@@ -35,11 +35,16 @@ not send the mark (older than the control frames) is followed the same way;
 its replay is known to be over only when a row at or above the greeting's
 `end_offset` arrives, and the resume point moves with rows alone.
 
-**The window is told what delivery covers** (`Window.replaying`,
-`caught_up`, `interrupted`), so a rule that a partial window could make
-true is withheld until the replay is over (`rules.Threshold`). `Stale`
-does not wait for it: a connection stalled mid-replay must not hold every
-rule silent, and a stale age only grows while nothing arrives.
+**The window is told where an epoch starts** (`Window.new_epoch`), at every
+subscription accepted at a new seed: the first, and every one after a
+refusal. Delivery from there is gapless in offset order, which is what the
+window's completeness rests on (`window.Coverage`); `seeded` when rows below
+the seed exist and will never arrive, so the window takes nothing at or
+before the first row's time plus 2S as complete. A resume after a drop says
+nothing: it continues the same gapless delivery. A live-only subscription
+(a stream with no log, so no offset to resume at) starts an epoch every
+time, seeded, because whatever the broker took while it was away is lost.
+`Window.live` says whether the replay is over, for `describe` only.
 
 **After a drop, resume; after a refusal, re-seed.** A dropped connection
 (`TooSlow`, a broker restart, the network) reconnects with backoff, 1 s
@@ -181,7 +186,7 @@ class Follower:
             self._unaccepted = self.resume_at is not None
 
         start = self.resume_at
-        seeded = self._unaccepted and start is not None
+        fresh = self._unaccepted or start is None
         async with self._connect(
             self.uri,
             offset=start,
@@ -190,11 +195,12 @@ class Follower:
         ) as sub:
             self._unaccepted = False
             self._connected(start, sub.info)
-            self.window.replaying(
-                seeded=seeded
-                and start is not None
-                and start > streamcast_client.EARLIEST
-            )
+            self.window.live = False
+            if fresh:
+                self.window.new_epoch(
+                    seeded=start is None or start > streamcast_client.EARLIEST
+                )
+
             marks = "replay_end" in sub.control_kinds
             end = sub.info.end_offset
             if not marks and (start is None or end is None or start >= end):
@@ -247,7 +253,7 @@ class Follower:
         )
 
     def _caught_up(self, end: int | None) -> None:
-        self.window.caught_up(self._clock())
+        self.window.live = True
         log.info("%s: replay over at %s; following live", self.uri, end)
 
     def _unreadable(self, offset: int | None) -> None:
@@ -267,7 +273,7 @@ class Follower:
             self.since = self._clock()
 
         self.connected = False
-        self.window.interrupted()
+        self.window.live = False
 
     def _failed(self, why: str) -> None:
         if self._why is None:

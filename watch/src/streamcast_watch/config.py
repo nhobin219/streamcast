@@ -9,9 +9,10 @@
 
 **Everything a rules file can get wrong is refused at load**, naming the rule
 and the field, and never repeating a value it refused: an unknown `kind`, a duplicate name, `points` above `of` or
-below 1, a duration that is not above zero, a key no kind reads, and a metric
+below 1, a duration that is not above zero, a key no kind reads, a metric
 name that is not one by OpenTelemetry's instrument name syntax
-(`otel.METRIC_NAME`). A refused value is the file's own and can be of any
+(`otel.METRIC_NAME`), and (in `build_rules`) a threshold whose ring needs
+more than `max_buckets` buckets. A refused value is the file's own and can be of any
 length or hold anything, so an error says what the field is and the fixed
 grammar it was checked against, and nothing from the file but a rule name
 that fits `_NAMEABLE`. An alerter that starts is one whose every rule is well
@@ -42,9 +43,10 @@ from streamcast_watch.rules import (
     Invalid,
     Match,
     Rule,
+    Threshold,
     duration,
 )
-from streamcast_watch.window import Window
+from streamcast_watch.window import Watched, Window
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -67,8 +69,28 @@ class Settings:
     minute, well past the longest rule. Below the broker's `max_replay`
     (100,000 by default), or the replay is refused and re-seeded smaller."""
 
-    cache_max_points: int = 20_000
-    """Points a window holds at most, whatever their age (about 4 MB)."""
+    max_skew: float = 15.0
+    """S, seconds: how far a publisher's clock may be from the broker's, the
+    broker's from this process's, and the broker's from itself within a
+    replay. Checked on every row; a row beyond it is a clock fault, not
+    evidence (`window.Window.add`). Settled verdicts lag by 2S."""
+
+    max_lag: float = 300.0
+    """Seconds the complete evidence may trail `now` and a `Threshold` still
+    read OK; past it the verdict is UNKNOWN."""
+
+    unknown_after: int = 20
+    """UNKNOWN evaluations in a row before one [UNKNOWN] notice: 5 minutes at
+    `evaluate_every`."""
+
+    max_series: int = 64
+    """Series one `Threshold` holds at most; a new one past it is refused,
+    and the intervals it had rows in cannot be decided."""
+
+    max_buckets: int = 256
+    """Buckets one series' ring may need (`Threshold.ring`); a rule needing
+    more is refused at load. With `max_series`, a rule's hard size bound:
+    64 × 256 summaries of about 250 bytes, 4 MiB."""
 
     evaluate_every: float = 15.0
     """Seconds between evaluations of every rule."""
@@ -87,9 +109,18 @@ class Settings:
     """A notice pending longer than this stops the liveness beat."""
 
     def __post_init__(self) -> None:
-        if self.replay_rows < 0 or self.cache_max_points < 1:
-            msg = "replay_rows must be >= 0 and cache_max_points >= 1"
+        if self.replay_rows < 0:
+            msg = "replay_rows must be >= 0"
             raise ValueError(msg)
+
+        if self.max_skew < 0:
+            msg = "max_skew must be >= 0"
+            raise ValueError(msg)
+
+        for field in ("unknown_after", "max_series", "max_buckets"):
+            if getattr(self, field) < 1:
+                msg = f"{field} must be >= 1"
+                raise ValueError(msg)
 
         for field in (
             "evaluate_every",
@@ -97,6 +128,7 @@ class Settings:
             "retry_max",
             "beat_every",
             "overdue",
+            "max_lag",
         ):
             if getattr(self, field) <= 0:
                 msg = f"{field} must be above zero"
@@ -269,10 +301,17 @@ def _match(raw: object) -> MatchDefinition:
     )
 
 
-def build_rules(rules_file: RulesFile) -> list[Rule]:
-    """Every rule in the file, as the live object its kind names."""
-    return [
-        KINDS[definition.kind](
+def build_rules(rules_file: RulesFile, settings: Settings) -> list[Rule]:
+    """Every rule in the file, as the live object its kind names.
+
+    Raises `RulesError` for a `Threshold` whose ring needs more than
+    `settings.max_buckets` buckets, naming the rule and `of` and `period`
+    but neither value: the ring is what bounds a rule's memory, so a rule
+    past it is refused before anything is followed.
+    """
+    rules = []
+    for index, definition in enumerate(rules_file.rules, 1):
+        rule = KINDS[definition.kind](
             name=definition.name,
             stream=definition.stream,
             match=Match(
@@ -284,26 +323,39 @@ def build_rules(rules_file: RulesFile) -> list[Rule]:
             keep_firing_for=definition.keep_firing_for,
             **dict(definition.options),
         )
-        for definition in rules_file.rules
-    ]
+        if isinstance(rule, Threshold) and rule.ring(settings) > settings.max_buckets:
+            label = (
+                f"rule {definition.name!r}"
+                if _NAMEABLE.fullmatch(definition.name)
+                else f"rule #{index}"
+            )
+            msg = (
+                f"{label}: fields 'of' and 'period': the rule needs more than "
+                f"max_buckets ({settings.max_buckets}) buckets per series; "
+                f"of + 3 + ceil(max_lag / period) + ceil(2 max_skew / period) "
+                f"must be at most max_buckets"
+            )
+            raise RulesError(msg)
+
+        rules.append(rule)
+
+    return rules
 
 
 def build_windows(
     rules: Sequence[Rule], settings: Settings, started: float
 ) -> dict[str, Window]:
-    """One window per stream the rules read, keeping what any of its rules
-    matches, for as long as the longest of them looks back."""
+    """One window per stream the rules read, holding each of its rules'
+    evidence (`Rule.evidence`) and the stream's coverage."""
     by_stream: dict[str, list[Rule]] = {}
     for rule in rules:
         by_stream.setdefault(rule.stream, []).append(rule)
 
     return {
         stream: Window(
-            keep=lambda series, on=tuple(r.match for r in on_stream): any(
-                match(series) for match in on
-            ),
-            horizon=max(rule.horizon for rule in on_stream),
-            max_points=settings.cache_max_points,
+            [Watched(r.name, r.match, r.evidence(settings)) for r in on_stream],
+            max_skew=settings.max_skew,
+            max_lag=settings.max_lag,
             started=started,
         )
         for stream, on_stream in by_stream.items()

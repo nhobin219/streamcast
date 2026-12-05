@@ -18,12 +18,15 @@ from typing import Literal, Protocol
 
 log = logging.getLogger(__name__)
 
-State = Literal["ALARM", "OK"]
+State = Literal["ALARM", "OK", "UNKNOWN", "EVALUABLE"]
+"""ALARM and OK are a rule starting and ceasing to hold; UNKNOWN and EVALUABLE
+are a rule becoming unable to be evaluated for long enough to say so, and
+able again (`Alerter`)."""
 
 
 @dataclass(frozen=True, slots=True)
 class Notice:
-    """One state change of one rule, as a person reads it."""
+    """One change of one rule, as a person reads it."""
 
     rule: str
     state: State

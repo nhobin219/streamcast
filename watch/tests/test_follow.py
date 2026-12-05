@@ -23,8 +23,8 @@ from streamcast_watch.config import Settings
 from streamcast_watch.follow import Follower
 from streamcast_watch.notify import Notice
 from streamcast_watch.rules import Match, Stale
-from streamcast_watch.window import Window
 from watch_support import (
+    Recorded,
     Script,
     ScriptedBroker,
     free_port,
@@ -39,17 +39,13 @@ if TYPE_CHECKING:
 FAST = Settings(backoff_min=0.01, backoff_max=0.05)
 
 
-def window(started: float = 0.0) -> Window:
-    return Window(
-        keep=lambda series: series.name == names.HEARTBEAT,
-        horizon=3600.0,
-        max_points=10_000,
-        started=started,
-    )
+def window(started: float = 0.0, rules: tuple[Stale, ...] = ()) -> Recorded:
+    return Recorded(rules, started=started)
 
 
-def values(w: Window) -> list[float | None]:
-    return [p.value for p in w.points(lambda _s: True)]
+def values(w: Recorded) -> list[object]:
+    """Every heartbeat the follower delivered, in the order it did."""
+    return w.values
 
 
 @contextlib.asynccontextmanager
@@ -64,7 +60,7 @@ async def following(follower: Follower) -> AsyncIterator[Follower]:
 
 
 def follower(
-    uri: str, w: Window, settings: Settings = FAST, **kwargs: object
+    uri: str, w: Recorded, settings: Settings = FAST, **kwargs: object
 ) -> Follower:
     return Follower(uri, w, [names.HEARTBEAT], settings, **kwargs)  # ty: ignore[invalid-argument-type]
 
@@ -87,9 +83,10 @@ async def test_replay_bounded_by_replay_rows(broker, tmp_path):
         assert f.resume_at == 102  # the broker's replay-end mark, past the filtered row
 
         await stream.send(heartbeat(102))
-        await until(lambda: len(w) == 11)
+        await until(lambda: len(w.values) == 11)
 
     assert values(w)[-1] == 102
+    assert w.epochs == [True], "seeded above EARLIEST: rows below it exist"
 
 
 async def test_resume_after_drop_no_gap_no_duplicate(broker, tmp_path):
@@ -99,11 +96,11 @@ async def test_resume_after_drop_no_gap_no_duplicate(broker, tmp_path):
     w = window()
     f = follower(broker.uri, w)
     async with following(f):
-        await until(lambda: len(w) == 5 and f.live)
+        await until(lambda: len(w.values) == 5 and f.live)
         # A live row last, so the resume point comes from a row rather than
         # from the replay's end mark.
         await stream.send(heartbeat(6))
-        await until(lambda: len(w) >= 6)
+        await until(lambda: len(w.values) >= 6)
         assert f.resume_at == 7
 
         await broker.stop()
@@ -114,18 +111,25 @@ async def test_resume_after_drop_no_gap_no_duplicate(broker, tmp_path):
         await offline.aclose()
 
         stream = await broker.start(tmp_path)
-        await until(lambda: len(w) >= 10 and f.live)
+        await until(lambda: len(w.values) >= 10 and f.live)
         await stream.send_many([heartbeat(11), heartbeat(12)])
         await until(lambda: f.last_offset == 12)
 
     assert values(w) == list(range(1, 13))
+    assert w.epochs == [False], "a resume after a drop keeps the epoch"
 
 
 async def test_unreachable_broker_reads_stale():
     """Nothing listens: the follower never connects, delivers nothing, and
     the stale rule fires `after` its period from the alerter's start."""
     started = 1_800_000_000.0
-    w = window(started)
+    rule = Stale(
+        name="Silent",
+        stream="metrics",
+        match=Match(name=names.HEARTBEAT, service=names.PUBLISHER),
+        after=180.0,
+    )
+    w = window(started, (rule,))
     tries: list[float] = []
 
     async def sleep(_delay: float) -> None:
@@ -142,7 +146,7 @@ async def test_unreachable_broker_reads_stale():
 
     assert len(tries) == 3
     assert not f.connected
-    assert len(w) == 0
+    assert len(w.values) == 0
 
     sent: list[Notice] = []
 
@@ -154,12 +158,6 @@ async def test_unreachable_broker_reads_stale():
         async def beat(self, now: float) -> None:
             pass
 
-    rule = Stale(
-        name="Silent",
-        stream="metrics",
-        match=Match(name=names.HEARTBEAT, service=names.PUBLISHER),
-        after=180.0,
-    )
     alerter = Alerter(
         [rule], {"metrics": w}, {"metrics": f}, Recording(), Silent(), FAST
     )
@@ -181,7 +179,7 @@ async def test_ahead_reseeds(broker, tmp_path):
     w = window()
     f = follower(broker.uri, w)
     async with following(f):
-        await until(lambda: len(w) == 20 and f.live)
+        await until(lambda: len(w.values) == 20 and f.live)
         assert f.resume_at == 21
 
         await broker.stop()
@@ -190,12 +188,14 @@ async def test_ahead_reseeds(broker, tmp_path):
         await recreated.aclose()
         await broker.start(second)
 
-        await until(lambda: len(w) == 23)
+        await until(lambda: len(w.values) == 23)
         await until(lambda: f.live)
 
     assert values(w)[-3:] == [101, 102, 103]
     assert f.last_offset == 3
     assert f.resume_at == 4
+    # The refused resume re-seeded, and the window was told: a new epoch.
+    assert w.epochs == [False, False]
 
 
 # -- the resume point, against the real client and a broker faked at the wire ----
@@ -249,6 +249,7 @@ async def test_a_drop_at_any_moment_skips_and_repeats_nothing(moment, mark):
     assert values(w) == [1, 3, 4, 42, 99]
     assert (broker.marks > 0) == mark
     assert broker.probes == 1, "a drop must resume, never seed again"
+    assert w.epochs == [True], "a resume says nothing to the window"
     resumed = {
         "before_greeting": 1,
         "before_first_row": 1,
@@ -330,7 +331,10 @@ async def test_no_log_line_error_or_notice_holds_a_frame(caplog):
         Script(code=1011, reason=SENTINEL),
     ]
 
-    w = window()
+    always = Stale(
+        name="Silent", stream="metrics", match=Match(name="nothing.here"), after=1.0
+    )
+    w = window(rules=(always,))
     views: list[str] = []
     bodies: list[str] = []
 
@@ -341,10 +345,6 @@ async def test_no_log_line_error_or_notice_holds_a_frame(caplog):
     class Silent:
         async def beat(self, now: float) -> None:
             pass
-
-    always = Stale(
-        name="Silent", stream="metrics", match=Match(name="nothing.here"), after=1.0
-    )
 
     async def after_each_failure(_delay: float) -> None:
         # The interleaving point: a failure handled, before the reconnect.
@@ -361,7 +361,7 @@ async def test_no_log_line_error_or_notice_holds_a_frame(caplog):
         async with broker.serving():
             f = follower(broker.uri, w, sleep=after_each_failure)
             async with following(f):
-                await until(lambda: broker.idle.is_set() and len(w) == 1)
+                await until(lambda: broker.idle.is_set() and len(w.values) == 1)
 
     # Not vacuous: each misbehaviour happened and was named by its kind.
     text = "\n".join(r.getMessage() for r in caplog.records)

@@ -21,12 +21,21 @@ there was nothing to have changed from. Everything above it is ordinary.
   it is chosen, and the point moves only past a delivered row or to the mark, so a drop
   at any moment, before the greeting included, skips and repeats no row. A refused
   resume (`ahead`, `too_old`, `evicted`) replays a bounded window again. The `Window`
-  cache is memory only, bounded by its rules' longest look-back and by
-  `cache_max_points` (20,000), both by `streamcast_ts` whatever order rows arrive in,
-  and is rebuilt from the stream on every start: a cache, not a second copy. It records
-  what it lost (an eviction, a removal inside the look-back, the rows below a seed), and
-  a `Threshold` interval whose verdict a lost row could make true does not breach, so
-  eviction delays an ALARM and never causes one. No log line or notice holds a row or a
+  cache is memory only, holds no rows, and is rebuilt from the stream on every start:
+  a cache, not a second copy. Each rule keeps its own evidence of the rows it matches:
+  `Stale` one number, the newest `min(streamcast_ts, receipt)`; `Threshold`, per
+  series, a ring of `period`-aligned buckets of `min`, `max` and `last` by
+  `time_unix_nano`, at most `max_series` (64) series and `max_buckets` (256) buckets
+  each, so no rule's traffic can touch another's evidence and nothing is evicted.
+  Completeness is tracked per stream on the observation clock, between a `low` edge
+  (the rows below a seed) and `high = max_at − 2·max_skew` (the rows not yet
+  delivered), from broker stamps with `max_skew` (15 s) counted twice; every row is
+  checked against it, and a row beyond it is a clock fault, not evidence. A threshold
+  is BREACH, OK only on complete evidence within `max_lag` (300 s), or UNKNOWN;
+  UNKNOWN keeps a firing rule firing and restarts its clear timer, and after
+  `unknown_after` (20) evaluations sends one `[UNKNOWN]` naming the cause, then one
+  `[EVALUABLE]` when the rule can be decided again. A rule whose ring needs more than
+  `max_buckets` is refused at load. No log line or notice holds a row or a
   frame; a failure is named by its kind. Rules are a `Rule` base class with `Stale`
   and `Threshold` subclasses, loaded from one YAML file that is checked whole at
   start. The check refuses an unknown kind, a duplicate
@@ -39,8 +48,8 @@ there was nothing to have changed from. Everything above it is ordinary.
   `streamcast_ts` and the alerter's start. A broker that is down, a follower that
   cannot connect and an alerter restarted with nothing to replay therefore all read
   as stale after the rule's period. The `Alerter` evaluates every 15 s and sends one
-  ALARM and one OK per state change, the OK after `keep_firing_for` (5m) of not
-  holding. A notice that fails is retried with backoff and never dropped. The
+  ALARM and one OK per state change, the OK after `keep_firing_for` (5m) of unbroken
+  OK. A notice that fails is retried with backoff and never dropped. The
   `Notifier` and `Liveness` seams have `LogNotifier` and `NoLiveness` only; the
   `aws` extra (`boto3>=1.34.41`) is declared for their AWS implementations, which come
   next. The CLI is `streamcast-watch alert --rules PATH --broker URI --notifier log`

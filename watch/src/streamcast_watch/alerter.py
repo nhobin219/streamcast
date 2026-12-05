@@ -5,18 +5,34 @@ evaluates each rule against its stream's window, in memory, then delivers
 what is pending, then beats. A slow notifier delays the next evaluation and
 starts no second one.
 
-**Two states per rule, and one notice per change.** OK to FIRING sends one
-ALARM. FIRING to OK sends one OK, once the rule has been false for its
-`keep_firing_for` (5 minutes by default) without a break. Nothing is sent
-again while the state holds. `keep_firing_for` is what turns a pod that is
-Ready for seconds between five-minute back-offs into one ALARM, rather than
-an ALARM and an OK every five minutes.
+**Two states per rule, three verdicts, and one notice per change.** A rule
+is OK or FIRING; each evaluation's verdict is BREACH, OK or UNKNOWN
+(`rules.Verdict`):
+
+* BREACH: OK to FIRING sends one ALARM, and the clear timer stops.
+* OK starts the clear timer, or lets it run. FIRING clears, with one OK,
+  only once the verdict has been OK for the rule's `keep_firing_for` (5
+  minutes by default) without a break.
+* UNKNOWN sends nothing and restarts the clear timer: a rule that cannot be
+  evaluated is never taken to have cleared, so a FIRING rule stays firing.
+
+`keep_firing_for` is also what turns a pod that is Ready for seconds between
+five-minute back-offs into one ALARM, rather than an ALARM and an OK every
+five minutes. Nothing is sent again while the state holds.
+
+**Sustained UNKNOWN is said, once.** After `unknown_after` (20) UNKNOWN
+evaluations in a row, one `[UNKNOWN] <rule>` notice names the causes; the
+next definite verdict, BREACH or OK, sends one `[EVALUABLE] <rule>`. These
+are a second pair beside ALARM and OK, through the same notifier, and say
+only the rule's name, the causes, the counts and identifying attributes
+(`Series.label`), and the alerter's own view of the stream.
 
 **A notice is never dropped.** One that fails (`NotifyFailed`) stays pending,
 in order, and is tried again at later evaluations with a delay doubling up to
 `retry_max`. A rule that changes state twice while its notices wait collapses
-rather than queueing: an ALARM, OK, ALARM sequence is one ALARM, which is the
-state a person must act on, so the queue holds at most two notices per rule.
+rather than queueing, each pair on its own: an ALARM, OK, ALARM sequence is
+one ALARM, which is the state a person must act on, and UNKNOWN, EVALUABLE,
+UNKNOWN is one UNKNOWN, so the queue holds at most four notices per rule.
 While one waits longer than `overdue`, the liveness beat stops, so the
 outside alarm says the alerter cannot deliver.
 
@@ -34,7 +50,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from streamcast_watch.notify import Notice, NotifyFailed, State
-from streamcast_watch.rules import Finding, stamp
+from streamcast_watch.rules import Finding, Verdict, stamp
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -57,7 +73,22 @@ class View(Protocol):
 @dataclass(slots=True)
 class _Status:
     firing: bool = False
-    false_since: float | None = None
+    ok_since: float | None = None
+    """When the current unbroken run of OK verdicts began: the clear timer."""
+
+    unknown_run: int = 0
+    """UNKNOWN verdicts in a row."""
+
+    unknown_said: bool = False
+    """Whether an [UNKNOWN] went out for the current run."""
+
+
+_PAIRS: dict[State, frozenset[State]] = {
+    "ALARM": frozenset({"ALARM", "OK"}),
+    "OK": frozenset({"ALARM", "OK"}),
+    "UNKNOWN": frozenset({"UNKNOWN", "EVALUABLE"}),
+    "EVALUABLE": frozenset({"UNKNOWN", "EVALUABLE"}),
+}
 
 
 @dataclass(slots=True)
@@ -133,8 +164,25 @@ class Alerter:
 
     def _evaluate(self, rule: Rule, finding: Finding, now: float) -> None:
         status = self._status[rule.name]
-        if finding.holds:
-            status.false_since = None
+        if finding.verdict is Verdict.UNKNOWN:
+            status.ok_since = None
+            status.unknown_run += 1
+            if (
+                status.unknown_run >= self._settings.unknown_after
+                and not status.unknown_said
+            ):
+                status.unknown_said = True
+                self._queue(rule, "UNKNOWN", finding, now)
+
+            return
+
+        status.unknown_run = 0
+        if status.unknown_said:
+            status.unknown_said = False
+            self._queue(rule, "EVALUABLE", finding, now)
+
+        if finding.verdict is Verdict.BREACH:
+            status.ok_since = None
             if not status.firing:
                 status.firing = True
                 self._queue(rule, "ALARM", finding, now)
@@ -144,12 +192,12 @@ class Alerter:
         if not status.firing:
             return
 
-        if status.false_since is None:
-            status.false_since = now
+        if status.ok_since is None:
+            status.ok_since = now
 
-        if now - status.false_since >= rule.keep_firing_for:
+        if now - status.ok_since >= rule.keep_firing_for:
             status.firing = False
-            status.false_since = None
+            status.ok_since = None
             self._queue(rule, "OK", finding, now)
 
     def _queue(self, rule: Rule, state: State, finding: Finding, now: float) -> None:
@@ -160,7 +208,11 @@ class Alerter:
             body=self._body(rule, state, finding, now),
         )
         log.warning("%s at %s", notice.subject, stamp(now))
-        mine = [entry for entry in self._pending if entry.notice.rule == rule.name]
+        mine = [
+            entry
+            for entry in self._pending
+            if entry.notice.rule == rule.name and entry.notice.state in _PAIRS[state]
+        ]
         if len(mine) >= 2 and mine[-2].notice.state == state:
             # [X, Y] then X again: Y is superseded before anyone read it,
             # and X is already waiting to say what holds now.
@@ -174,10 +226,22 @@ class Alerter:
         )
 
     def _body(self, rule: Rule, state: State, finding: Finding, now: float) -> str:
-        lines = [rule.says.strip()] if rule.says.strip() else []
+        if state == "UNKNOWN":
+            lines = [
+                f"{rule.name} could not be evaluated for "
+                f"{self._settings.unknown_after} evaluations in a row, as of "
+                f"{stamp(now)}. It sends no ALARM or OK until it can; a FIRING "
+                f"rule stays firing.",
+                *(f"Because of {reason}." for reason in finding.reasons),
+            ]
+        elif state == "EVALUABLE":
+            lines = [f"{rule.name} can be evaluated again as of {stamp(now)}."]
+        else:
+            lines = [rule.says.strip()] if rule.says.strip() else []
+
         if state == "OK":
             lines.append(
-                f"{rule.name} has not held for {int(rule.keep_firing_for)}s; "
+                f"{rule.name} has read OK for {int(rule.keep_firing_for)}s; "
                 f"it is clear as of {stamp(now)}."
             )
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from streamcast_watch import names
+from streamcast_watch import cli, names
 from streamcast_watch.config import (
     RulesError,
     RulesFile,
@@ -12,8 +12,8 @@ from streamcast_watch.config import (
     build_windows,
     metric_names,
 )
-from streamcast_watch.rules import Stale, Threshold
-from streamcast_watch.window import Point, Series
+from streamcast_watch.rules import Stale, Threshold, Verdict
+from streamcast_watch.window import Buckets, Newest, Point, Series
 
 D3 = """
 rules:
@@ -36,7 +36,7 @@ def load(tmp_path, text: str) -> RulesFile:
 
 
 def test_the_approved_rules_load(tmp_path):
-    rules = build_rules(load(tmp_path, D3))
+    rules = build_rules(load(tmp_path, D3), Settings())
     silent, serving, restarting = rules
     assert isinstance(silent, Stale) and silent.after == 180
     assert silent.match.service == names.PUBLISHER
@@ -48,10 +48,15 @@ def test_the_approved_rules_load(tmp_path):
     assert restarting.keep_firing_for == 600
     assert serving.keep_firing_for == 300
 
-    # One window for the stream, as long as its longest rule looks back.
+    # One window for the stream, holding each rule's own evidence: one number
+    # for the stale rule, rings of 14 and 11 buckets for the thresholds.
     windows = build_windows(rules, Settings(), started=0.0)
     assert set(windows) == {"sortie-metrics"}
-    assert windows["sortie-metrics"].horizon == 35 * 60
+    window = windows["sortie-metrics"]
+    assert isinstance(window.evidence("SortieWatchSilent"), Newest)
+    rings = [window.evidence(r.name) for r in (serving, restarting)]
+    assert all(isinstance(ring, Buckets) for ring in rings)
+    assert [ring.ring for ring in rings if isinstance(ring, Buckets)] == [14, 11]
 
 
 def test_refuses_points_above_of(tmp_path):
@@ -153,7 +158,7 @@ def test_a_service_s_own_metrics_need_only_rule_entries(tmp_path):
     follower is filtered to them, and the rule fires on their rows.
     Falsified by restoring the allow-list against `names`: the file was
     refused at `match`."""
-    rules = build_rules(load(tmp_path, CUSTOM))
+    rules = build_rules(load(tmp_path, CUSTOM), Settings())
     longest = load(tmp_path, CUSTOM.replace("Billing/heartbeat-v2", "b" * 255))
     assert longest.rules[1].match.name == "b" * 255
     backlog, silent = rules
@@ -169,11 +174,12 @@ def test_a_service_s_own_metrics_need_only_rule_entries(tmp_path):
     now = 1_000.0
     for observed, depth in ((now - 100, 150.0), (now - 30, 180.0)):
         window.add(
-            Point(at=observed, observed=observed, series=queue, value=depth), now
+            Point(at=observed, observed=observed, series=queue, value=depth),
+            observed,
         )
 
     found = backlog.holds(window, now)
-    assert found.holds, found.detail
+    assert found.verdict is Verdict.BREACH, found.detail
     assert "2 of the last 3" in found.detail[0]
 
 
@@ -243,3 +249,45 @@ def test_a_file_that_is_not_yaml_is_not_quoted(tmp_path):
 
     assert SENTINEL not in str(refused.value)
     assert "not valid YAML" in str(refused.value)
+
+
+def test_refuses_a_rule_whose_ring_exceeds_max_buckets(tmp_path, capsys, monkeypatch):
+    """A threshold whose ring (`of + 3 + ceil(max_lag / period) +
+    ceil(2 max_skew / period)`) is past `max_buckets` exits 2 before
+    anything connects, naming the rule and `of` and `period`, never their
+    values. 250 one-minute buckets need 259. Falsified by building rules
+    without the check: `main` went on to connect."""
+    rules = tmp_path / "rules.yaml"
+    rules.write_text(
+        D3.replace("period: 1m, points: 3, of: 5", "period: 1m, points: 3, of: 250")
+    )
+
+    def connects(*_args, **_kwargs):
+        raise AssertionError("a rule past max_buckets must exit before connecting")
+
+    monkeypatch.setattr(cli, "alert", connects)
+    code = cli.main(["alert", "--rules", str(rules), "--broker", "ws://127.0.0.1:1"])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "rule 'SortieBrokerNotServing'" in err
+    assert "fields 'of' and 'period'" in err
+    assert "max_buckets (256)" in err
+    assert "250" not in err and "259" not in err
+
+    # The approved rules fit, at 14 and 11 buckets.
+    assert len(build_rules(load(tmp_path, D3), Settings())) == 3
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["max_skew", "max_lag", "unknown_after", "max_series", "max_buckets"],
+)
+def test_settings_refuse_without_repeating_the_value(field):
+    """Each new bound is checked where it is defined, and its error names
+    the field, never the value. Falsified by dropping a check (no error)
+    and by putting the value in the message."""
+    value = -987_654_321
+    with pytest.raises(ValueError, match=f"^{field} must be") as refused:
+        Settings(**{field: value})
+
+    assert "987654321" not in str(refused.value)
