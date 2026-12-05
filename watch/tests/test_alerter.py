@@ -335,8 +335,8 @@ async def test_sustained_unknown_notifies_once_and_recovers():
     and the rule, and no attribute but the identifying ones. Forty more
     send nothing. Rows return: the first definite verdict sends one
     [EVALUABLE], and forty more send nothing. Falsified by never notifying
-    (no [UNKNOWN]) and by notifying on every UNKNOWN evaluation (59 of
-    them)."""
+    (no [UNKNOWN]) and by notifying on every UNKNOWN evaluation (each of
+    them: 41 [UNKNOWN] notices)."""
     settings = Settings()
     rule = Threshold(
         name="Down",

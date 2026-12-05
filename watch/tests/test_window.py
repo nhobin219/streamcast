@@ -103,9 +103,8 @@ def buckets(w: Window, rule: Rule) -> Buckets:
 def test_time_and_point_bounds(caplog):
     """`Stale` keeps one number; a `Threshold` at most `max_series` × its ring
     of summaries, all inside the ring; a row no rule matches and a row
-    without `streamcast_ts` keep nothing. Falsified by never pruning the
-    ring (`Buckets.trim` returning at once): 2,880 summaries past the bound
-    of 640."""
+    without `streamcast_ts` keep nothing. Falsified by never deleting a
+    bucket below the ring: the summaries held passed `max_series` × ring."""
     silent = Stale(
         name="Silent", stream="m", match=Match(name=names.HEARTBEAT), after=180.0
     )
@@ -235,8 +234,8 @@ def test_series_cap_refuses_new_series_and_says_so(caplog):
     """Series 65 is refused: the 64 held are untouched, the bucket it had a
     row in is marked, a rule a missing series could flip (`max below`) is
     UNKNOWN, and a subset-safe breach on the held rows (`min below`) is
-    still BREACH. Logged once. Falsified by evicting the oldest series
-    instead (series 65 held, `max below` read OK), and by not marking the
+    still BREACH. Logged once per rule. Falsified by evicting the oldest
+    series instead (series 0 gone, series 65 held), and by not marking the
     bucket (`max below` read BREACH, which the whole stream is not)."""
     unsafe = threshold("max", "below", name="unsafe")
     safe = threshold("min", "below", name="safe")
@@ -253,7 +252,6 @@ def test_series_cap_refuses_new_series_and_says_so(caplog):
     assert buckets(w, unsafe).summaries() == before
     assert len(before) == 64
     assert {label for label, _ in before} == {s.label() for s in pods[:64]}
-    assert buckets(w, unsafe).marks == {int(T0 / 60) + 1}
     refused = [r for r in caplog.records if "refusing a new series" in r.getMessage()]
     assert len(refused) == 2  # once per rule, not per row
 
@@ -264,6 +262,7 @@ def test_series_cap_refuses_new_series_and_says_so(caplog):
     assert found.verdict is Verdict.UNKNOWN, found.detail
     assert any("series cap" in reason for reason in found.reasons)
     assert verdict(safe, w, 200) is Verdict.BREACH
+    assert buckets(w, unsafe).marks == {int(T0 / 60) + 1}
 
 
 # -- volume on one metric never withholds another's ---------------------------------
@@ -374,7 +373,8 @@ def test_seed_grid_never_manufactures_a_breach():
     verdict is UNKNOWN or the whole stream's, so BREACH only if the whole
     stream breaches. Falsified by `low` = the first row's stamp + S (one S):
     the step at the fourth row put an omitted row in a bucket the seeded
-    window took as complete, and 144 verdicts differed."""
+    window took as complete, and 56 seeded verdicts differed from the whole
+    stream's."""
     wrong = []
     decided = 0
     for values in itertools.product((0.0, 2.0), repeat=len(GRID)):
@@ -403,7 +403,8 @@ def test_undelivered_rows_cannot_complete_a_bucket():
     the whole breaches in buckets the prefix has not reached. That is a
     later verdict, not a false one.) Falsified by `high` = `max_at` and by
     `high` = `max_at − S`: the row taken at 90 after the one at 100,
-    observed at 80, belonged to a bucket the prefix took as complete."""
+    observed at 80, belonged to a bucket the prefix took as complete (7,746
+    and 6,288 mismatches)."""
     wrong = []
     compared = 0
     for values in itertools.product((0.0, 2.0), repeat=len(GRID)):
@@ -479,29 +480,33 @@ def test_clock_beyond_bound_is_a_fault_not_evidence(check, caplog):
 
 
 def test_refused_resume_starts_a_new_epoch():
-    """After a refused resume (`evicted`), the follower re-seeds and the
-    window starts a new epoch (`test_follow` checks the follower says so).
-    Nothing is complete until the new epoch's first row has come and its
-    `low` has left the window, however complete the old epoch was.
-    Falsified by keeping `max_at` across the re-seed (OK at once), and by
-    keeping `low` (OK once the first row came)."""
+    """After a refused resume (`evicted`) the follower re-seeds at the
+    earliest offset still served, so the new epoch replays rows older than
+    the ones the old epoch ended on; the window starts a new epoch
+    (`test_follow` checks the follower tells it). Nothing is complete until
+    the new epoch's first row has come and its `low` has left the settled
+    window, however complete the old epoch was; then the replay decides
+    alone. Falsified by keeping `max_at` across the re-seed (the replayed
+    rows read as a broker clock stepping back, and the rule stayed UNKNOWN
+    for a ring span), and by keeping `low` (OK once the first row came)."""
     rule = threshold("max", "below")
     w = build([rule])
-    for t in range(0, 300, 10):
+    for t in range(0, 600, 10):
         offer(w, t, 2)
 
-    assert verdict(rule, w, 300) is Verdict.OK
+    assert verdict(rule, w, 600) is Verdict.OK
 
     w.new_epoch(seeded=True)
-    assert verdict(rule, w, 300) is Verdict.UNKNOWN
+    assert verdict(rule, w, 600) is Verdict.UNKNOWN
 
-    # The new seed's first row, then rows every 10 s: `low` is 305 + 30.
+    # The re-seed replays from 300, received from 600 on: `low` is 300 + 30.
     seen = {}
-    for t in range(305, 600, 10):
-        offer(w, t, 2)
-        seen[t] = verdict(rule, w, t)
+    for t in range(300, 900, 10):
+        now = max(t, 600)
+        offer(w, t, 2, now=now)
+        seen[t] = verdict(rule, w, now)
 
-    # W_E's one bucket must start after 335: [360, 420), settled once
+    # The settled bucket must start after 330: [360, 420), settled once
     # `high` = t − 30 reaches 420.
     assert {v for t, v in seen.items() if t < 450} == {Verdict.UNKNOWN}
-    assert {v for t, v in seen.items() if t >= 455} == {Verdict.OK}
+    assert {v for t, v in seen.items() if t >= 450} == {Verdict.OK}

@@ -438,8 +438,9 @@ def test_no_cap_turns_a_false_threshold_true():
     breaches needed: a capped verdict is UNKNOWN or the whole stream's, so
     a rule that is BREACH capped is BREACH whole. The cap may make a rule
     undecidable; it never makes one fire. Falsified by not marking the
-    bucket a refused series had a row in: `min above`, `max below` and
-    `increase` read BREACH capped and not whole."""
+    bucket a refused series had a row in: 3,575 capped verdicts differed,
+    608 `min above` and 608 `max below` reading BREACH where the whole
+    stream does not, and the rest OK where it breaches."""
     now = T0 + 135
     # Buckets [0, 30), [30, 60), [60, 90); 5 is a series' value before the
     # oldest for `increase` only once its baseline reaches back to it.

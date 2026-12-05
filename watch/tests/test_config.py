@@ -284,8 +284,8 @@ def test_refuses_a_rule_whose_ring_exceeds_max_buckets(tmp_path, capsys, monkeyp
 )
 def test_settings_refuse_without_repeating_the_value(field):
     """Each new bound is checked where it is defined, and its error names
-    the field, never the value. Falsified by dropping a check (no error)
-    and by putting the value in the message."""
+    the field, never the value. Falsified by putting the value in each
+    message: all five failed."""
     value = -987_654_321
     with pytest.raises(ValueError, match=f"^{field} must be") as refused:
         Settings(**{field: value})
