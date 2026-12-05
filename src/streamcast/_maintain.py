@@ -332,18 +332,32 @@ def _flush_slot(role: str, flush_every: float) -> int:
     return math.floor((time.time() - lag) / flush_every)
 
 
+@dataclass(frozen=True)
+class Completed:
+    """A retention invocation returned, including a no-op."""
+
+
+@dataclass(frozen=True)
+class Failed:
+    """Only the failure kind crosses the public status boundary."""
+
+    kind: str
+
+
 def retain(
     streams: Sequence[tuple[Path, str]],
     logs: dict[str, litelink.WriteHandle],
     *,
     duckdb: litelink.DuckDBPolicy | None = None,
     checkpoint: Callable[[], None] | None = None,
+    report: Callable[[str, Completed | Failed], None] | None = None,
 ) -> None:
     """One retention pass over each stream that has a window (`_retention`).
 
     Per stream, and guarded per stream, as `sweep` guards per log. Only a
     stream whose live log this process opened: that is the handle its live
-    log is truncated through. A held claim is a pass skipped, not an error.
+    log is truncated through. Each stream reports one outcome; a held claim
+    reports its failure kind without exporting exception text to public stats.
     """
     for home, name in streams:
         if checkpoint is not None:
@@ -357,18 +371,25 @@ def retain(
                 else logs.get(str(home / metadata.live_log.name))
                 or logs.get(metadata.live_log.name)
             )
+            outcome: Completed | Failed = Failed("not_opened")
             if live is not None:
                 _retention.run(home, name, live, duckdb=duckdb)
+                outcome = Completed()
 
         except RuntimeError as exc:
+            outcome = Failed(type(exc).__name__)
             print(f"[retain] {name}: skipped: {exc}", file=sys.stderr, flush=True)
 
         except Exception as exc:  # noqa: BLE001 — see `sweep`
+            outcome = Failed(type(exc).__name__)
             print(
                 f"[retain] {name}: retrying next pass: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
+
+        if report is not None:
+            report(str(home / name), outcome)
 
 
 def sweep(
@@ -430,6 +451,7 @@ def sweep(
                 dict(logs),
                 duckdb=duckdb,
                 checkpoint=follow.checkpoint if follow is not None else None,
+                report=follow.retained if follow is not None else None,
             )
 
         for name, log in logs:
@@ -748,6 +770,14 @@ class _Follow:
                 time.time() if error is None else previous.ok_at, error
             )
 
+    def retained(self, name: str, outcome: Completed | Failed) -> None:
+        with self.mutex:
+            previous = self.status.last_retain.get(name, _plan.Pass())
+            self.status.last_retain[name] = _plan.Pass(
+                time.time() if isinstance(outcome, Completed) else previous.ok_at,
+                outcome.kind if isinstance(outcome, Failed) else None,
+            )
+
     def change(self) -> bool:
         with self.mutex:
             if self.changed.is_set() or self.terminating:
@@ -834,9 +864,23 @@ def _follow(run_dir: Path, role: str, group: str, argv: list[str] | None) -> int
     previous = signal.signal(signal.SIGTERM, stop)
     try:
         with _plan.role_lock(run_dir, role, group):
+            try:
+                seed = _plan.read_status(run_dir, role, group).last_retain
+            except (OSError, ValueError, msgspec.DecodeError):
+                seed = {}
+
             while True:
                 plan, error = _read_follow_plan(run_dir)
                 if plan is not None:
+                    spec = plan.roles.get(name)
+                    if spec is not None:
+                        keys = {
+                            str(Path(home) / stream) for home, stream in spec.streams
+                        }
+                        seed = {
+                            key: value for key, value in seed.items() if key in keys
+                        }
+
                     if (plan.streamcast, plan.litelink) != _plan.versions():
                         error = "version_mismatch"
                     elif name not in plan.roles:
@@ -849,7 +893,9 @@ def _follow(run_dir: Path, role: str, group: str, argv: list[str] | None) -> int
                             group,
                             plan,
                             argv,
-                            _plan.Status(plan.boot_id, plan.generation),
+                            _plan.Status(
+                                plan.boot_id, plan.generation, last_retain=seed
+                            ),
                         )
                         watcher = Thread(target=follow.watch, daemon=True)
                         watcher.start()
@@ -874,6 +920,7 @@ def _follow(run_dir: Path, role: str, group: str, argv: list[str] | None) -> int
                     else None,
                     error=error,
                     heartbeat_at=time.time(),
+                    last_retain=seed,
                 )
                 _plan.write_status(run_dir, role, group, status)
                 time.sleep(_POLL)

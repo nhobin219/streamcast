@@ -55,6 +55,7 @@ class Status(msgspec.Struct):
     logs_open: int = 0
     last_pass: dict[str, Pass] = msgspec.field(default_factory=dict)
     error: str | None = None
+    last_retain: dict[str, Pass] = msgspec.field(default_factory=dict)
 
 
 def versions() -> tuple[str, str]:

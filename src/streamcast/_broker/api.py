@@ -6,6 +6,8 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
@@ -23,7 +25,7 @@ from streamcast_client._protocol import CONTROL as CONTROL_SUBPROTOCOL
 from streamcast_client._tasks import join
 from websockets.exceptions import ConnectionClosed
 
-from streamcast import _stats
+from streamcast import _filesystems, _stats
 from streamcast._asgi import _Peer, _relative
 from streamcast._broker.model import (
     CONTROL,
@@ -399,8 +401,34 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
             ):
                 streams.append(generation.stream)
 
+        retention = None
+        if owner.external is not None:
+            # Share the role samples: retention adds no second status-file read.
+            statuses = {
+                name: owner.external.read_status(name)
+                for name in (owner.external.roles or {})
+            }
+            retention = owner.external.retention(
+                {stream.name: stream.stats for stream in streams},
+                now=time.time(),
+                statuses=statuses,
+            )
+            children = owner.external.status(statuses=statuses)
+        else:
+            children = owner.child_status(counts=True)
+
+        filesystems = await asyncio.to_thread(
+            _filesystems.sample,
+            {name: storage.root for name, storage in config.storage_profiles.items()},
+            statvfs=os.statvfs,
+        )
         return Response(
-            _stats.payload(streams, children=owner.child_status(counts=True)),
+            _stats.payload(
+                streams,
+                children=children,
+                retention=retention,
+                filesystems=filesystems,
+            ),
             media_type="application/json",
         )
 

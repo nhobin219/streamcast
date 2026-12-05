@@ -7,6 +7,25 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Added
+
+- `/stats` reports completed retention age for readable streams under external
+  maintenance, preserving each last success in the role status file across sidecar
+  restarts within the pod. No-op passes count; failures retain the last success and
+  expose only their kind. Missing or corrupt status counts age from stream open.
+- `/stats` reports filesystem used, available and capacity bytes per storage profile,
+  with one threaded `statvfs` per profile and `df` utilization semantics excluding
+  root-reserved blocks. A failed sample omits the profile and logs errno.
+  Measured in one session on this machine, eight durable streams, external roles,
+  one profile, HTTPX ASGI transport, 50 warm-up requests then 500 sequential requests:
+  median **0.579 → 1.595 ms**, p95 **0.620 → 2.340 ms**. These are local request
+  timings, not network or deployment measurements.
+
+This is additive API for the planned 0.34.0 minor. The watch integration and operator
+approval of #289's D1–D6 are pending; this change must not be merged or released yet.
+
 ## 0.33.0 — 2026-12-05
 
 Nothing is required of existing broker or client users: their code is identical to

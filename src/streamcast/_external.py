@@ -19,10 +19,11 @@ import msgspec
 from litelink import S3Options
 from streamcast_client._tasks import thread
 
-from streamcast import _plan
+from streamcast import _plan, _retention_status
 from streamcast._broker.model import ExternalMaintain
 from streamcast._maintain import FLUSHED, ROLES
 from streamcast._spec import Stream
+from streamcast._stats import Stats
 from streamcast._stream import StreamHandle
 
 logger = logging.getLogger(__name__)
@@ -208,10 +209,36 @@ class External:
         if not closing:
             await thread(self.broker_status, "serving", [])
 
-    def status(self, visible: set[str] | None = None) -> dict[str, Any]:
+    def retention(
+        self,
+        stats: dict[str, Stats],
+        *,
+        now: float,
+        statuses: dict[str, _plan.Status | None] | None = None,
+    ) -> dict[str, dict]:
+        result = {}
+        for name, spec in (self.roles or {}).items():
+            if name.startswith("clean-published."):
+                result.update(
+                    _retention_status.entries(
+                        spec.streams,
+                        self.read_status(name) if statuses is None else statuses[name],
+                        stats,
+                        now,
+                    )
+                )
+
+        return result
+
+    def status(
+        self,
+        visible: set[str] | None = None,
+        *,
+        statuses: dict[str, _plan.Status | None] | None = None,
+    ) -> dict[str, Any]:
         roles = {}
         for name, spec in (self.roles or {}).items():
-            status = self.read_status(name)
+            status = self.read_status(name) if statuses is None else statuses[name]
             age = None if status is None else time.time() - status.heartbeat_at
             ready = (
                 status is not None
