@@ -183,12 +183,6 @@ class Alerter:
     def firing(self, rule: str) -> bool:
         return self._status[rule].firing
 
-    def overdue(self, now: float) -> bool:
-        """Whether a notice has waited longer than `Settings.overdue`."""
-        return any(
-            now - entry.since > self._settings.overdue for entry in self._pending
-        )
-
     async def run(self) -> None:
         """Evaluate, deliver and beat every `evaluate_every`, until cancelled."""
         while True:

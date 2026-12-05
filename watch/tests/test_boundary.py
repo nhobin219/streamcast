@@ -85,6 +85,7 @@ def test_the_beat_reads_no_finding():
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             modules.append(node.module or "")
+            modules.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.Import):
             modules.extend(alias.name for alias in node.names)
 

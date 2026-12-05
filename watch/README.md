@@ -7,9 +7,23 @@ sends one notice when a rule starts to hold and one when it clears. A rule it ca
 evaluate is said to be UNKNOWN, never taken as clear.
 
 ```bash
-pip install streamcast-watch
+pip install streamcast-watch==0.33.0
 streamcast-watch alert --rules rules.yaml --broker ws://127.0.0.1:8765 --notifier log
 ```
+
+The PyPI project is **`streamcast-watch`**, first published with 0.33.0;
+install `streamcast-watch[aws]==0.33.0` for SNS and CloudWatch. The release image is
+`ghcr.io/nhobin219/streamcast-watch:0.33.0` (linux/amd64 and linux/arm64), with the
+AWS extra installed. It runs `tini -- streamcast-watch` as `10001:10001`:
+
+```sh
+docker run --rm ghcr.io/nhobin219/streamcast-watch:0.33.0 --help
+```
+
+For deployment, pin the multi-arch manifest digest printed by the release's
+**Publish versioned multi-architecture watch image → Merge release digests** step:
+`ghcr.io/nhobin219/streamcast-watch:0.33.0@sha256:…`.
+See [release preparation](../docs/RELEASE.md) before the first tag.
 
 Its other half is a publisher: `streamcast-watch publish` reads, from inside a
 Kubernetes pod, whether each workload in a targets file is serving and how often its
