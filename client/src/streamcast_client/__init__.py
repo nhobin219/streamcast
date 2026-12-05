@@ -6,7 +6,7 @@ broker APIs belong to the full streamcast distribution.
 
 from importlib.metadata import PackageNotFoundError, version
 
-from streamcast_client._client import Subscription, connect
+from streamcast_client._client import Control, ReplayEnd, Subscription, connect
 from streamcast_client._cursor import Cursor
 from streamcast_client._errors import (
     AcknowledgedRowsLost,
@@ -27,7 +27,7 @@ from streamcast_client._errors import (
     TooSlow,
     Unavailable,
 )
-from streamcast_client._protocol import EARLIEST, Greeting, PublisherMark
+from streamcast_client._protocol import EARLIEST, ControlKind, Greeting, PublisherMark
 from streamcast_client._publish import Publication, publish
 
 try:
@@ -41,6 +41,9 @@ __all__ = [
     "PublisherMark",
     "connect",
     "Subscription",
+    "Control",
+    "ControlKind",
+    "ReplayEnd",
     "Cursor",
     "Greeting",
     "EARLIEST",

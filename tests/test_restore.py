@@ -320,6 +320,57 @@ class TestTheFenceIsNotDistance:
         finally:
             await revived.aclose()
 
+    async def test_a_fenced_replay_is_marked_at_the_frontier(
+        self, tmp_path, s3, bucket, serve, litestream
+    ):
+        """The replay of a restored stream stops at 200, the old box's last
+        row, and the mark says the frontier above the fence: completion does
+        not depend on a row existing near the top of the window.
+
+        Falsified by marking one above the last row replayed rather than at
+        the frontier: the client refused the mark as disagreeing with the
+        greeting.
+        """
+        stream, handle = produce(tmp_path / "box_a", bucket, s3)
+        with handle:
+            await stream.send_many([row(i) for i in range(200)])
+            while handle.seal(flush=True) is not None:
+                pass
+
+            handle.advance()
+            handle.publish(flush=True)
+            ship(handle.write_replication_config(), s3, litestream)
+
+        revived = streamcast.StreamHandle.restore(
+            "trades",
+            root=tmp_path / "box_b",
+            published=bucket,
+            s3_options=s3,
+            binary=str(litestream),
+            replay_published=True,
+        )
+        try:
+            async with serve(revived, maintain=False) as uri:
+                async with streamcast.connect(
+                    uri, offset=151, control={"replay_end"}
+                ) as sub:
+                    replayed = [await sub.recv() for _ in range(50)]
+                    mark = await sub.recv()
+                    await revived.send(row(500))
+                    live = await sub.recv()
+                    frontier = sub.info.end_offset
+        finally:
+            await revived.aclose()
+
+        assert [
+            item[0] for item in replayed if not isinstance(item, streamcast.ReplayEnd)
+        ] == list(range(151, 201))
+        assert frontier is not None
+        assert frontier > 1_000_000, "the restore fenced the offsets above 200"
+        assert mark == streamcast.ReplayEnd(frontier)
+        assert not isinstance(live, streamcast.ReplayEnd)
+        assert live[0] == frontier, "the first live row is at the frontier"
+
     async def test_a_genuinely_distant_cursor_is_still_refused(self, serve, log):
         """The bound still bounds. Counting rows is not removing the limit."""
         stream = streamcast.StreamHandle("trades", log=log, max_replay=5)

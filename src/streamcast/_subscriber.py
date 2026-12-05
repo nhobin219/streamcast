@@ -140,7 +140,11 @@ class Subscriber:
         """
         await self._connection.close(code, reason)
 
-    async def run(self, replay: AsyncIterator[tuple[int, bytes]] | None) -> None:
+    async def run(
+        self,
+        replay: AsyncIterator[tuple[int, bytes]] | None,
+        mark: bytes | None = None,
+    ) -> None:
         """Pump until the connection ends, whichever end ends it.
 
         **The pump alone is not enough, and the reason is asymmetry.** A
@@ -157,7 +161,7 @@ class Subscriber:
         SUBSCRIBER, created once at attach — not two per message, which is
         what racing inside the pump's loop would have cost.
         """
-        pump = asyncio.create_task(self.pump(replay))
+        pump = asyncio.create_task(self.pump(replay, mark))
         gone = asyncio.create_task(self._connection.wait_closed())
         try:
             done, _pending = await asyncio.wait(
@@ -176,8 +180,13 @@ class Subscriber:
             # a traceback per disconnect, about nothing.
             await asyncio.gather(pump, gone, return_exceptions=True)
 
-    async def pump(self, replay: AsyncIterator[tuple[int, bytes]] | None) -> None:
-        """Send the replay, then the live queue, until the connection ends.
+    async def pump(
+        self,
+        replay: AsyncIterator[tuple[int, bytes]] | None,
+        mark: bytes | None = None,
+    ) -> None:
+        """Send the replay, then `mark`, then the live queue, until the
+        connection ends.
 
         The replay goes first and the live queue fills behind it — which is
         the whole reason `max_backlog` and `max_replay` are sized against each
@@ -185,6 +194,18 @@ class Subscriber:
         to finish within `max_backlog` messages of live traffic or the
         subscriber is dropped the moment it catches up, having done all the
         work. See `StreamHandle` for the arithmetic the defaults are chosen by.
+
+        **`mark` is the `replay_end` control frame, already encoded**, or
+        None for a subscriber that did not select it. Sent here, between the
+        two loops, because this task is the connection's only writer once the
+        greeting is out: program order puts it after the last replayed row,
+        whether or not any matched, and before the first live one, with no
+        lock. It never enters the queue, so it takes no `max_backlog` slot,
+        and the overflow sentinel is read only by the live loop, so a
+        subscriber that overflowed during its replay still gets the mark
+        before its 4429. Encoded by `serve_subscriber` from the frontier the
+        greeting names, so this cannot send a different one. It is not a
+        data frame and the yield checkpoint does not count it.
         """
         remaining = self._yield_every
         if replay is not None:
@@ -194,6 +215,9 @@ class Subscriber:
                 if not remaining:
                     remaining = self._yield_every
                     await asyncio.sleep(0)
+
+        if mark is not None:
+            await self._connection.send(mark, text=True)
 
         while True:
             frame = await self._queue.get()

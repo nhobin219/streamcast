@@ -252,6 +252,43 @@ class TestItClosesTheGap:
         # published table holds `streamcast_ts`, and a catch-up must not surface it.
         assert {tuple(row) for _offset, _ts, row in got} == {("i", "pad")}
 
+    async def test_catch_up_rows_then_replay_then_mark(self, serve, published_log, s3):
+        """Under `catch_up=True` the rows from the published tables come
+        first, then the server's replay, then one `ReplayEnd` with the live
+        connection's `end_offset`, then the live rows: one contiguous stream
+        with the mark where the replay ends.
+
+        Falsified by building the catch-up's subscription without the
+        requested kinds: the client met the mark as an object frame it had
+        not asked for and raised `ProtocolError`.
+        """
+        stream = streamcast.StreamHandle("trades", log=published_log, max_replay=600)
+        await fill(stream, published_log)
+
+        async with serve(stream, maintain=False) as uri:
+            async with streamcast.connect(
+                uri,
+                offset=300,
+                catch_up=True,
+                s3_options=s3,
+                control={"replay_end"},
+            ) as sub:
+                got: list = []
+                while not got or not isinstance(got[-1], streamcast.ReplayEnd):
+                    got.append(await sub.recv())
+
+                await stream.send({"i": TOTAL, "pad": PAD})
+                live = await sub.recv()
+                assert sub.control_kinds == {"replay_end"}
+                frontier = sub.info.end_offset
+
+        *rows, mark = got
+        assert [offset for offset, _ts, _row in rows] == list(range(300, TOTAL + 1))
+        assert frontier == TOTAL + 1
+        assert mark == streamcast.ReplayEnd(frontier)
+        assert not isinstance(live, streamcast.ReplayEnd)
+        assert live[0] == frontier
+
     @pytest.mark.slow
     async def test_a_long_catch_up_is_not_dropped_for_falling_behind(
         self, serve, published_log, s3

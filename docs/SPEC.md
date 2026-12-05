@@ -283,6 +283,136 @@ to hand ASGI a `str`, so it decodes once per subscriber, ~50 ns. A receiver
 validates UTF-8 on a text frame — ~50 ns on a typical 87-byte frame, against
 ~590 ns for msgspec to parse it.
 
+### Control frames
+
+A subscriber can ask to be sent **control frames**: JSON objects, in order
+with the rows on the one data connection, that say something about the
+subscription rather than carry a row. It asks by offering the WebSocket
+subprotocol `streamcast.control.1` (`Sec-WebSocket-Protocol`). The broker
+selects it only on a subscribe — a publisher is sent nothing after its
+greeting — and only when it was offered; a connection that does not select
+it is sent exactly what it always was, greeting included.
+
+```
+{"streamcast":4,"stream":"trades","end_offset":1861,"replay":[1200,1861],…,"control":["replay_end"]}
+[1200,1790038800120001,{"event_ts":1790038800119456,"price":85561.0,"amount":0.2,"side":1}]
+…
+[1860,1790038800123999,{"event_ts":1790038800123401,"price":85565.0,"amount":0.01,"side":0}]
+{"control":"replay_end","end_offset":1861}
+[1861,1790038800124001,{"event_ts":1790038800123456,"price":85565.0,"amount":0.015,"side":0}]
+```
+
+**How a reader tells them apart.** The first frame is the greeting, an
+object with `"streamcast"`. After it, an **array** is a row,
+`[offset, ts, msg]`, and an **object** is a control frame: it always has a
+string `"control"` naming its kind, and its other keys are that kind's
+fields. One `Array.isArray` in any language. These are application frames,
+not RFC 6455's control frames (close, ping, pong).
+
+**The greeting lists the kinds this broker sends**, as `"control"`, on a
+connection that selected the token and on no other. **A reader skips a
+control frame whose kind it does not know**, which is what lets a later
+broker add a kind under the same token: adding one is a value of `"control"`
+here, an entry in the greeting's list, and an entry in the clients' table.
+The Python client also skips a kind it knows and its caller did not ask
+for. A kind goes to every selected connection unrequested only if its rate
+is bounded by the stream's own events — once per connection, or once per
+publish; a kind with a timer of its own would need a selection per
+subscription, which this convention does not have.
+
+**One token for the whole convention, not one per kind**, because RFC 6455
+§4.2.2 lets a server select at most one subprotocol per connection: a token
+per feature could never be combined with a second. The `.1` is the
+convention's revision. It changes only if an existing kind's meaning changes
+or a kind needs the client to act on the wire; a client that knows `.2`
+offers `streamcast.control.2, streamcast.control.1` and the broker selects
+the highest it knows.
+
+#### `replay_end`
+
+```
+{"control":"replay_end","end_offset":1861}
+```
+
+Sent **exactly once** per selected subscribe: after the greeting, after the
+last replayed row whether or not any row matched `where=`, and before the
+first live row — and before a 4429 close, since the replay did finish. On a
+live-only subscribe, or one whose replay is empty, it follows the greeting
+directly.
+
+**It means: this subscription will receive no row below `end_offset` that it
+has not already received.** `end_offset` is the greeting's `end_offset`, the
+frontier read at the I2 join (§3), and `null` on a stream with no log. It is
+not a row count and not the last offset sent: a restore fence or a filter can
+leave the last replayed row far below it, and the greeting's `replay` window
+cannot say how many rows the replay will hold. Without the mark a filtered
+subscriber cannot tell "the replay is over" from "a matching row is still
+being read"; with it, it can, in order with the rows.
+
+**A connection that ends before the mark never sent it**, so its absence
+means "not known to be complete" — after a 4416 mid-replay, a disconnect or
+a shutdown alike. The mark is per connection and never assumed: a reconnect
+gets a new frontier and a new mark. It moves neither the Python client's
+`Subscription.offset` nor its cursor, which stay the last row handed over.
+
+**Against a broker from before the convention.** It ignores the offer and
+selects nothing. The Python client then opens as before, with
+`Subscription.control_kinds` empty and no control frame. **A browser's
+`WebSocket` does not:** the WHATWG standard fails a connection that requested
+protocols and was answered with none, so it closes with 1006, before
+`open`, with no reason — what a network error looks like. **A reader whose
+connection fails like that against an older broker reconnects once without
+the subprotocol, and treats that broker as sending no control frames for
+that connection.** A page served by its own broker never meets this. The
+sketch acts on whichever of `error` and `close` comes first before `open`,
+once: a browser fires both, and Node 22's `WebSocket` fires only the
+`error`. A connection cannot close before it opens for any reason but a
+failed handshake, so an unreachable broker is retried once too, and fails
+the same way. `tests/test_node.py` runs the sketch verbatim in Node's
+`WebSocket`, against a new broker and an old one:
+
+```js
+const CONTROL = "streamcast.control.1";
+const KINDS = ["replay_end"]; // the kinds this reader knows; others are skipped
+
+function subscribe(url, { onGreeting, onRow, onControl }) {
+  const open = (protocols) => {
+    const ws = new WebSocket(url, protocols);
+    let opened = false;
+    let retried = false;
+    let greeting;
+    const fallBack = () => {
+      // An older broker selects nothing, and the browser fails the handshake.
+      if (!opened && !retried && protocols.length > 0) {
+        retried = true;
+        open([]);
+      }
+    };
+    ws.onopen = () => (opened = true);
+    ws.onerror = fallBack; // Node 22 reports only this
+    ws.onclose = fallBack; // a browser follows it with a close, 1006
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (greeting === undefined) {
+        greeting = data;
+        onGreeting(data, ws.protocol === CONTROL ? data.control ?? [] : []);
+      } else if (Array.isArray(data)) {
+        onRow(data); // [offset, ts, msg]
+      } else if (KINDS.includes(data.control)) {
+        onControl(data); // {"control": "replay_end", "end_offset": N}
+      }
+    };
+  };
+  open([CONTROL]);
+}
+```
+
+**A proxy between the two** changes this only if it rewrites the header. One
+that strips the request's offer looks like an older broker. One that strips
+only the response's selection leaves the broker sending control frames to a
+client that saw none selected: the Python client raises `ProtocolError` at
+the first one, and a browser fails the handshake.
+
 ### Refusals
 
 A close frame gives the reason 123 bytes, which is not a sentence. So a refusal
@@ -405,6 +535,19 @@ that needs the transaction in §6c.
    ├───────────────────────────────┤├──────────────────────────────────►
 requested                      frontier
 ```
+
+**The `replay_end` mark (§2) sits on this line.** `serve_subscriber` encodes
+it from the same `frontier` local the greeting and the replay range use, and
+hands it to the subscriber's pump, which sends it between the loop that sends
+the replay and the loop that drains the live queue. After the greeting the
+pump is the connection's only writer, so program order in one task, then
+TCP, orders it after every replayed row and before every live one: a row
+published mid-replay waits in the queue behind it. It never enters the
+queue, so it takes no `max_backlog` slot, and the overflow sentinel is read
+only by the live loop, so an overflow during the replay is told after the
+mark. No statement goes between the join and the frontier read for it.
+`tests/test_invariants.py` checks where the send sits, and
+`tests/test_replay_end.py` forces a publish into a held replay page.
 
 Both invariants are checked out of the AST by `tests/test_invariants.py`,
 because both compile fine when broken and fail only under a race nobody will

@@ -7,6 +7,44 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Added
+
+- **Control frames, and the end of a replay.** A subscriber can now tell where
+  its replay ends and live delivery begins, including a filtered replay that
+  matched nothing, without guessing from the clock. `connect(control={"replay_end"})`
+  on both clients offers the WebSocket subprotocol `streamcast.control.1`. A broker
+  that selects it lists the kinds it sends in the greeting's `"control"`
+  (`Subscription.control_kinds`). It sends `{"control":"replay_end","end_offset":N}`
+  once, after the last replayed row and before the first live one. The subscription
+  yields it as `ReplayEnd(end_offset)`, in order with the rows. `N` is the greeting's
+  `end_offset`: the subscription will receive no row below it that it has not
+  already received. A control frame is a JSON object naming its kind, where a row is
+  an array, so further kinds come under the same token. Readers skip a kind they do
+  not know, and the Python client yields only the kinds the caller asked for. Exports
+  `ReplayEnd`, `Control` and `ControlKind` from both packages.
+- **Non-breaking.** A subscriber that does not offer the token receives the same
+  bytes as before, greeting included; `connect` without `control=` yields `Row` as
+  before; `VERSION` stays 4. `ReplayEnd` moves neither `Subscription.offset` nor the
+  cursor, and a connection that ends before it never sent it.
+- **Upgrade order: brokers first, then turn on `control=`.** A Python client that
+  asks an older broker opens as before, with `control_kinds` empty and no control
+  item. A browser that offers the token to an older broker has the connection fail
+  with 1006: `docs/SPEC.md` §2 gives the reader its fallback, one reconnect without
+  the subprotocol.
+- **Measured per-row cost** of `Subscription.recv`, in one session on
+  linux-aarch64, CPython 3.13.18, as medians of three interleaved runs. Over a
+  loopback socket the three are within noise of each other: **19.65 µs** a row on
+  0.31.0, **19.62 µs** with this change and no `control=`, and **19.48 µs** with
+  `control=`. On the client's own work alone, read from an in-memory connection,
+  it costs **1,833 ns** on 0.31.0, **1,973 ns** without `control=` and **2,031 ns**
+  with it. That is about 140 ns a row, from the check for a control item in `recv`
+  and for a skipped frame in `_take`. Rows still go through `decode` unchanged, and
+  a control frame is parsed again only after `decode` refuses it.
+- **Interop:** the matrix includes 0.31.0, and a client asking for control frames
+  opens against every release in it with `control_kinds` empty and every row.
+
 ## 0.31.0 — 2026-12-02
 
 ### Added
