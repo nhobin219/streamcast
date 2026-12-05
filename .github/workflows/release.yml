@@ -109,6 +109,13 @@ jobs:
       # What a release carries, exactly: both distributions' sdist and wheel at
       # the tag's version, and nothing else. The publish partition and the
       # GitHub release both take dist/ whole, so a file here is a file shipped.
+      #
+      # One file is expected and ignored, by name: `.gitignore` (containing
+      # `*`), which uv writes into the output directory beside what it builds
+      # (uv 0.13.1; `tests/test_release_workflow.py` runs the real build). It
+      # is never shipped: the upload below sets `include-hidden-files: false`
+      # (its default) and says so, and the shell globs that move and attach
+      # `dist/*` skip a dotfile. Any other file, hidden or not, still fails.
       - name: The release carries exactly the two distributions
         run: |
           python3 - <<'PY'
@@ -121,7 +128,10 @@ jobs:
               for name in ("streamcast", "streamcast_client")
               for suffix in (".tar.gz", "-py3-none-any.whl")
           }
-          got = {path.name for path in Path("dist").iterdir()}
+          uv_bookkeeping = ".gitignore"
+          got = {
+              path.name for path in Path("dist").iterdir() if path.name != uv_bookkeeping
+          }
           if got != want:
               raise SystemExit(
                   f"dist/ must hold exactly {sorted(want)}; "
@@ -134,6 +144,7 @@ jobs:
         with:
           name: dist
           path: dist/
+          include-hidden-files: false
 
   smoke:
     name: Install both wheels and publish from the client alone
