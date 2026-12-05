@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import msgspec
+from streamcast_client._passes import Pass as Pass
 
 from streamcast._spec import NAME
 
@@ -43,11 +44,6 @@ class Plan(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     format: int = 1
 
 
-class Pass(msgspec.Struct):
-    ok_at: float | None = None
-    error: str | None = None
-
-
 class Status(msgspec.Struct):
     boot_id: str | None = None
     applied_generation: int | None = None
@@ -55,6 +51,7 @@ class Status(msgspec.Struct):
     logs_open: int = 0
     last_pass: dict[str, Pass] = msgspec.field(default_factory=dict)
     error: str | None = None
+    last_retain: dict[str, Pass] = msgspec.field(default_factory=dict)
 
 
 def versions() -> tuple[str, str]:

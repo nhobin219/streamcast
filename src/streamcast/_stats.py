@@ -120,16 +120,28 @@ class Stats:
     """
 
 
-def payload(streams: Iterable[StreamHandle], *, children: dict | None = None) -> bytes:
+def payload(
+    streams: Iterable[StreamHandle],
+    *,
+    children: dict | None = None,
+    retention: dict | None = None,
+    filesystems: dict | None = None,
+) -> bytes:
     """Every stream's stats as a JSON object, for the `/stats` response.
 
+    `retention` is per-stream completed-pass age, or null without external roles.
+    `filesystems` contains per-profile used, available and total capacity bytes.
+    Its utilization denominator is used + available, excluding reserved blocks.
+
     `served_at` is here so a caller can measure its own skew against this
-    server rather than assume the two clocks agree — the ages are already
-    immune to that, and this makes the wall-clock fields usable too.
+    server rather than assume the two clocks agree — send ages use the
+    monotonic clock, while retention ages use the kernel boot clock.
     """
     return json.encode(
         {
             "served_at": time.time(),
+            "retention": retention,
+            "filesystems": filesystems if filesystems is not None else {},
             "streams": [stream.stats for stream in streams],
             "children": children
             if children is not None

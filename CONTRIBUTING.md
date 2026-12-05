@@ -61,7 +61,7 @@ same commit if you genuinely need it:
 
 types   feat fix refactor perf test docs build chore
 scopes  catchup ci client cursor deps errors examples log maintain protocol
-        replay replicate schema server spec stream subscriber watch
+        replay replicate schema server spec stats stream subscriber watch
 ```
 
 Write the body for someone reading `git log` in a year: what was wrong, why this fix and

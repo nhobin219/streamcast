@@ -24,6 +24,7 @@ TYPES = {"feat", "fix", "refactor", "perf", "test", "docs", "build", "chore"}
 # the history it groups. The list is CLOSED — an unknown scope is rejected, so
 # add one here in the same commit that needs it.
 SCOPES = {
+    "stats",  # broker observability facts
     "protocol",  # §2  the wire format: frames, greeting, refusals
     "stream",  # §3  offsets, fan-out, the subscribe partition
     "subscriber",  # §4  the per-subscriber queue and its backpressure

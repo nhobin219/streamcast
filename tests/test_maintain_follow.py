@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import litelink
+import msgspec
 import pyarrow as pa
 import pytest
 from msgspec.structs import replace
@@ -562,3 +563,126 @@ def test_watcher_does_not_interrupt_twice_when_checkpoint_wins(run_dir, monkeypa
     assert changed.value
     assert follow.deadline is not None
     assert interrupts == []
+
+
+def test_retention_outcome_reaches_the_status_file(run_dir, monkeypatch):
+    current = plan(
+        roles={
+            "clean-published.default": _plan.RolePlan(1, streams=(("/data", "events"),))
+        }
+    )
+    _plan.write_plan(run_dir, current)
+    follow = _maintain._Follow(
+        run_dir, "clean-published", "default", current, [], _plan.Status()
+    )
+    monkeypatch.setattr(
+        _maintain._metadata,
+        "load",
+        lambda *args: SimpleNamespace(live_log=SimpleNamespace(name="events")),
+    )
+    monkeypatch.setattr(_maintain._retention, "run", lambda *args, **kwargs: None)
+
+    def stop_pass(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setitem(_maintain.ROLES, "clean-published", stop_pass)
+    with pytest.raises(KeyboardInterrupt):
+        _maintain.sweep(
+            [("/data/events", cast(litelink.WriteHandle, object()))],
+            "clean-published",
+            1,
+            streams=[(Path("/data"), "events")],
+            follow=follow,
+        )
+
+    follow.report()
+    saved = status(run_dir, "clean-published").last_retain["/data/events"]
+    assert saved.ok_at is not None and saved.error is None
+    follow.retained("/data/events", _maintain.Failed(RuntimeError("secret")))
+    follow.report()
+    assert status(run_dir, "clean-published").last_retain["/data/events"] == _plan.Pass(
+        saved.ok_at, "RuntimeError", saved.boot_s, saved.kernel_boot_id
+    )
+
+
+def seed_retention(run_dir):
+    _plan.write_status(
+        run_dir,
+        "clean-published",
+        "default",
+        _plan.Status(
+            last_retain={
+                "/data/events": _plan.Pass(10, None, 1000, "kernel-boot"),
+                "/data/removed": _plan.Pass(20, None, 2000, "kernel-boot"),
+            }
+        ),
+    )
+    return plan(
+        roles={
+            "clean-published.default": _plan.RolePlan(1, streams=(("/data", "events"),))
+        }
+    )
+
+
+def test_a_restarted_role_keeps_the_last_retention_success(run_dir, monkeypatch):
+    current = seed_retention(run_dir)
+    _plan.write_plan(run_dir, current)
+
+    def run(args, follow):
+        follow.report()
+        assert status(run_dir, "clean-published").last_retain == {
+            "/data/events": _plan.Pass(10, None, 1000, "kernel-boot")
+        }
+
+    monkeypatch.setattr(_maintain, "_run", run)
+    assert _maintain.main(args(run_dir, "clean-published")) == 0
+
+
+@pytest.mark.parametrize("removed_group", [False, True])
+def test_the_waiting_loop_does_not_erase_the_seed(run_dir, monkeypatch, removed_group):
+    current = seed_retention(run_dir)
+    _plan.write_plan(
+        run_dir,
+        replace(current, roles={})
+        if removed_group
+        else replace(current, state="fenced"),
+    )
+
+    def waiting(seconds):
+        expected = (
+            {}
+            if removed_group
+            else {"/data/events": _plan.Pass(10, None, 1000, "kernel-boot")}
+        )
+        assert status(run_dir, "clean-published").last_retain == expected
+        terminate()
+
+    monkeypatch.setattr(_maintain.time, "sleep", waiting)
+    assert _maintain.main(args(run_dir, "clean-published")) == 0
+
+
+class LegacyStatus(msgspec.Struct):
+    """The status schema before last_retain; unknown fields remain accepted."""
+
+    boot_id: str | None = None
+    applied_generation: int | None = None
+    heartbeat_at: float = 0
+    logs_open: int = 0
+    last_pass: dict[str, _plan.Pass] = msgspec.field(default_factory=dict)
+    error: str | None = None
+
+
+def test_status_compatibility_in_both_directions(run_dir):
+    legacy = LegacyStatus("boot", 2, 100, 1, {"/data/log": _plan.Pass(90)})
+    path = run_dir / "status/clean-published.default.json"
+    path.parent.mkdir()
+    path.write_bytes(msgspec.json.encode(legacy))
+    current = status(run_dir, "clean-published")
+    assert current.last_retain == {}
+    assert current.last_pass == legacy.last_pass
+    current.last_retain["/data/events"] = _plan.Pass(95)
+    _plan.write_status(run_dir, "clean-published", "default", current)
+    assert msgspec.json.decode(path.read_bytes(), type=LegacyStatus) == legacy
+    assert status(run_dir, "clean-published").last_retain == {
+        "/data/events": _plan.Pass(95)
+    }

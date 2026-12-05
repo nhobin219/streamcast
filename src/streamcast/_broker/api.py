@@ -6,12 +6,15 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
 from fastapi import FastAPI, Request, WebSocket
 from starlette.responses import JSONResponse, Response
+from streamcast_client import _filesystems
 from streamcast_client._errors import Close, NotReplayable, ProtocolError
+from streamcast_client._passes import boot_seconds
 from streamcast_client._protocol import (
     ACCEPTED,
     VERSION,
@@ -385,6 +388,11 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
     async def migration(name: str, request: Request):
         return await mutation(name, request, "migration")
 
+    filesystem_readers = {
+        name: _filesystems.FilesystemUsage(storage.root, lambda path: os.statvfs(path))
+        for name, storage in config.storage_profiles.items()
+    }
+
     @app.get(_stats.STATS_PATH if isinstance(config.stats, bool) else config.stats)
     async def stats(request: Request):
         if config.stats is False:
@@ -399,8 +407,34 @@ def application(config: BrokerConfig, streams=()) -> FastAPI:
             ):
                 streams.append(generation.stream)
 
+        retention = None
+        if owner.external is not None:
+            # Share the role samples: retention adds no second status-file read.
+            statuses = {
+                name: owner.external.read_status(name)
+                for name in (owner.external.roles or {})
+            }
+            retention = owner.external.retention(
+                {stream.name: stream.stats for stream in streams},
+                now=boot_seconds(),
+                started_at={stream.name: stream._started_boot_s for stream in streams},
+                statuses=statuses,
+            )
+            children = owner.external.status(statuses=statuses)
+        else:
+            children = owner.child_status(counts=True)
+
+        filesystems = await asyncio.to_thread(
+            _filesystems.sample,
+            filesystem_readers,
+        )
         return Response(
-            _stats.payload(streams, children=owner.child_status(counts=True)),
+            _stats.payload(
+                streams,
+                children=children,
+                retention=retention,
+                filesystems=filesystems,
+            ),
             media_type="application/json",
         )
 

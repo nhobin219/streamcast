@@ -20,7 +20,7 @@ import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import duckdb
@@ -30,7 +30,15 @@ import pytest
 from litelink import _handle
 
 import streamcast
-from streamcast import _maintain, _metadata, _published, _retention, _stream, _versions
+from streamcast import (
+    _maintain,
+    _metadata,
+    _plan,
+    _published,
+    _retention,
+    _stream,
+    _versions,
+)
 from streamcast._maintain import Maintain, Supervisor
 
 SCHEMA: dict[str, Any] = {
@@ -1215,3 +1223,65 @@ async def test_child_untraversable_spill_parent_is_nonfatal(
         locked.chmod(0o700)
 
     assert not (locked / "spill").exists()
+
+
+def test_a_noop_pass_is_reported_completed(monkeypatch, tmp_path):
+    outcomes = []
+    monkeypatch.setattr(
+        _metadata,
+        "load",
+        lambda *args: SimpleNamespace(live_log=SimpleNamespace(name="live")),
+    )
+    monkeypatch.setattr(_retention, "run", lambda *args, **kwargs: None)
+    _maintain.retain(
+        [(tmp_path, "events")],
+        {str(tmp_path / "live"): cast(litelink.WriteHandle, object())},
+        report=lambda *args: outcomes.append(args),
+    )
+    assert outcomes == [(str(tmp_path / "events"), _maintain.Completed())]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, ValueError])
+def test_a_failed_pass_keeps_the_last_success_and_names_the_kind(
+    monkeypatch, tmp_path, failure
+):
+    follow = _maintain._Follow(
+        tmp_path,
+        "clean-published",
+        "default",
+        cast(_plan.Plan, None),
+        [],
+        _plan.Status(last_retain={str(tmp_path / "events"): _plan.Pass(10)}),
+    )
+    monkeypatch.setattr(
+        _metadata,
+        "load",
+        lambda *args: SimpleNamespace(live_log=SimpleNamespace(name="live")),
+    )
+
+    def fail(*args, **kwargs):
+        raise failure("secret credential")
+
+    monkeypatch.setattr(_retention, "run", fail)
+    _maintain.retain(
+        [(tmp_path, "events")],
+        {"live": cast(litelink.WriteHandle, object())},
+        report=follow.retained,
+    )
+    assert follow.status.last_retain[str(tmp_path / "events")] == _plan.Pass(
+        10, failure.__name__
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata", [None, SimpleNamespace(live_log=SimpleNamespace(name="missing"))]
+)
+def test_an_unopened_stream_is_not_completed(monkeypatch, tmp_path, metadata):
+    outcomes = []
+    monkeypatch.setattr(_metadata, "load", lambda *args: metadata)
+    _maintain.retain(
+        [(tmp_path, "events")], {}, report=lambda *args: outcomes.append(args)
+    )
+    assert outcomes == [
+        (str(tmp_path / "events"), _maintain.Failed(_maintain.NotOpened()))
+    ]

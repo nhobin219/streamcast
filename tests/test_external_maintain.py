@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 from contextlib import closing
 from dataclasses import fields
@@ -13,6 +14,7 @@ from pathlib import Path
 import httpx
 import litelink
 import pytest
+from streamcast_client import _passes
 
 from streamcast import (
     BrokerConfig,
@@ -656,3 +658,128 @@ async def test_registry_groups_follow_storage_profile_names_and_recover(
         assert recovered.external.reports["events"]["marks_count"] == 0
     finally:
         await recovered.close()
+
+
+@pytest.mark.parametrize("ok_at, expected", [(None, 100), (50, 100), (150, 50)])
+@pytest.mark.parametrize("status_kind", ["valid", "missing", "corrupt"])
+async def test_stats_retention_age_counts_from_the_later_of_success_and_open(
+    tmp_path, definition, monkeypatch, ok_at, expected, status_kind
+):
+    app = create_app(config(tmp_path), streams=Opening(definition))
+    async with app.router.lifespan_context(app):
+        broker = app.state.broker
+        stream = broker.generations["events"].stream
+        monkeypatch.setattr(stream, "_started_boot_s", 100)
+        monkeypatch.setattr(_passes, "boot_id", lambda: "boot")
+        home = str(Path(stream.log.root) / "events")
+        if status_kind == "valid":
+            _plan.write_status(
+                tmp_path / "run",
+                "clean-published",
+                "default",
+                _plan.Status(
+                    last_retain={home: _plan.Pass(ok_at, "Conflict", ok_at, "boot")}
+                ),
+            )
+        elif status_kind == "corrupt":
+            path = tmp_path / "run/status/clean-published.default.json"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("{")
+
+        assert broker.external.retention(
+            {"events": stream.stats}, now=200, started_at={"events": 100}
+        ) == {
+            "events": {
+                "ok_at": ok_at if status_kind == "valid" else None,
+                "age_s": expected if status_kind == "valid" else 100,
+                "error": "Conflict" if status_kind == "valid" else None,
+            }
+        }
+
+
+async def test_stats_retention_omits_unreadable_streams(tmp_path, definition):
+    class Restricted(Grants):
+        async def allows(self, principal, action, resource):
+            return resource != "events"
+
+    app = create_app(
+        config(tmp_path, authorization=Restricted()), streams=Opening(definition)
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://broker"
+        ) as client:
+            response = await client.get("/stats")
+
+        assert response.status_code == 200
+        assert response.json()["retention"] == {}
+
+
+async def test_stats_retention_null_without_external_roles(
+    tmp_path, definition, monkeypatch
+):
+    def fail(path):
+        raise OSError(5, "private path")
+
+    monkeypatch.setattr("streamcast._broker.api.os.statvfs", fail)
+    app = create_app(BrokerConfig(maintain=False), streams=Opening(definition))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://broker"
+        ) as client:
+            response = await client.get("/stats")
+
+        assert response.status_code == 200
+        assert response.json()["retention"] is None
+        assert response.json()["filesystems"] == {}
+
+
+@pytest.mark.parametrize("identity", ["boot", "changed", None])
+async def test_stats_serves_retention_and_filesystem_values(
+    tmp_path, definition, monkeypatch, identity
+):
+    monkeypatch.setattr(_passes, "boot_id", lambda: "boot")
+    monkeypatch.setattr(_passes, "boot_seconds", lambda: 1000)
+    monkeypatch.setattr("streamcast._broker.api.boot_seconds", lambda: 15400)
+    monkeypatch.setattr(
+        "streamcast._broker.api.os.statvfs",
+        lambda path: os.statvfs_result((4096, 1024, 100, 40, 30, 0, 0, 0, 0, 255)),
+    )
+    app = create_app(
+        config(tmp_path, storage_profiles={"data": definition.storage}),
+        streams=Opening(definition),
+    )
+    async with app.router.lifespan_context(app):
+        stream = app.state.broker.generations["events"].stream
+        monkeypatch.setattr(stream, "_started_boot_s", 900)
+        follow = _maintain._Follow(
+            tmp_path / "run",
+            "clean-published",
+            "default",
+            _plan.read_plan(tmp_path / "run"),
+            [],
+            _plan.Status(),
+        )
+        monkeypatch.setattr(_maintain.time, "time", lambda: 8200)
+        follow.retained(str(Path(stream.log.root) / "events"), _maintain.Completed())
+        follow.report()
+        monkeypatch.setattr(_maintain.time, "time", lambda: -3600)
+        monkeypatch.setattr(_passes, "boot_id", lambda: identity)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://broker"
+        ) as client:
+            response = await client.get("/stats")
+
+        assert response.status_code == 200
+        assert response.json()["retention"]["events"] == {
+            "ok_at": 8200,
+            "age_s": 14400 if identity == "boot" else 14500,
+            "error": None,
+        }
+        assert response.json()["filesystems"] == {
+            "data": {
+                "used_bytes": 61440,
+                "available_bytes": 30720,
+                "capacity_bytes": 102400,
+            }
+        }
