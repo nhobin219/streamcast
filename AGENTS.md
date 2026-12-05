@@ -287,7 +287,10 @@ a sentence the change does not need.
     a fresh upload).
   - `build: X.Y.Z`, which bumps every distribution's `version`, both exact client
     pins and the workspace lock entries together, and renames `## Unreleased` to
-    `## X.Y.Z — <date>`.
+    `## X.Y.Z — <date>`. Bump the watch image tags in `README.md`,
+    `client/README.md`, `docs/API.md` and `watch/README.md`, the watch install pins
+    in `watch/README.md`, and the broker image tag in `charts/streamcast/README.md`
+    to the same version; see `docs/RELEASE.md` for the release guard.
 
   It is a minor release for new or breaking API, and a patch for fixes.
 - **A tag is the release, and a PyPI version can never be corrected.** Push a `v*` tag

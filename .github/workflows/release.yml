@@ -47,6 +47,30 @@ jobs:
           PY
           echo "every distribution and client pin match $tagged"
 
+      # Wheel descriptions carry these examples to PyPI; stale tags still pull
+      # successfully, so check them before publishing the descriptions.
+      - name: Documented install and image versions match the tag
+        run: |
+          python3 - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          references = {
+              "README.md": r"ghcr.io/nhobin219/streamcast-watch:([\w.+-]+)",
+              "client/README.md": r"ghcr.io/nhobin219/streamcast-watch:([\w.+-]+)",
+              "docs/API.md": r"ghcr.io/nhobin219/streamcast-watch:([\w.+-]+)",
+              "watch/README.md": r"(?:ghcr.io/nhobin219/streamcast-watch:|streamcast-watch(?:\[aws\])?==)([\w.+-]+)",
+              "charts/streamcast/README.md": r'tag: "([^"\n]+)"',
+          }
+          for path, pattern in references.items():
+              versions = re.findall(pattern, Path(path).read_text())
+              # X.Y.Z is a procedure placeholder, not a runnable version.
+              versions = [value for value in versions if value != "X.Y.Z"]
+              if not versions or any(value != version for value in versions):
+                  raise SystemExit(f"{path}: documented versions {versions} must match {version}")
+          PYTHON
+
       # A pushed tag cannot be corrected without re-running this workflow, so
       # its message is checked here too: annotated, reading "streamcast X.Y.Z"
       # like every tag since 0.19.0. Asked of the API, because checkout does
