@@ -9,6 +9,9 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## 0.33.0 — 2026-12-05
 
+Nothing is required of existing broker or client users: their code is identical to
+0.32.0.
+
 ### Added
 
 - **`streamcast-watch`, a subscriber that alerts on stream rules** (`watch/`, a third
@@ -50,9 +53,9 @@ there was nothing to have changed from. Everything above it is ordinary.
   as stale after the rule's period. The `Alerter` evaluates every 15 s and sends one
   ALARM and one OK per state change, the OK after `keep_firing_for` (5m) of unbroken
   OK. A notice that fails is retried with backoff and never dropped. The
-  `Notifier` and `Liveness` seams have `LogNotifier` and `NoLiveness` only; the
-  `aws` extra (`boto3>=1.34.41`) is declared for their AWS implementations, which come
-  next. The CLI is `streamcast-watch alert --rules PATH --broker URI --notifier log`
+  `Notifier` and `Liveness` seams provide `LogNotifier` and `NoLiveness`; the
+  `aws` extra (`boto3>=1.34.41`) provides their AWS implementations. The CLI is
+  `streamcast-watch alert --rules PATH --broker URI --notifier log`
   and `spec --stream NAME`. Its first publication is 0.33.0.
 - **The OTel metrics schema has one home**, `streamcast_watch.otel.METRICS_SCHEMA`,
   with the `AnyValue`, attribute, id and scope pieces it shares with the log and span
@@ -111,15 +114,14 @@ there was nothing to have changed from. Everything above it is ordinary.
 - **The watch's image, `docker/watch.Dockerfile`:** both commands, the `aws` extra and
   no broker, user `10001:10001`, read-only root friendly, its Python and uv images
   pinned by multi-platform index digest. The container workflow builds
-  and checks it on both architectures for every pull request; nothing publishes it.
+  and checks it on both architectures for every pull request; the release workflow
+  publishes it as `ghcr.io/nhobin219/streamcast-watch`.
 - **The watch refuses non-finite numbers at load.** A duration that overflows to
   infinity, one above a year, and a NaN, infinite or overflowing threshold are refused
-  naming the field, where before they built and then crashed a notice or never
-  breached; every `Settings` field is checked finite. An invalid `--notifier`,
-  `--liveness`, `--health-port` (now checked 0 to 65535), command or extra argument no
-  longer echoes the value. The clock-fault
-  documentation now says what the code does: a breach on held `min below` or
-  `max above` rows still fires during a fault.
+  naming the field; every `Settings` field is checked finite. An invalid `--notifier`,
+  `--liveness`, `--health-port` (checked 0 to 65535), command or extra argument is
+  refused without echoing the value. During a clock fault, a breach on held
+  `min below` or `max above` rows still fires.
 
 ## 0.32.0 — 2026-12-05
 

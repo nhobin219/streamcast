@@ -15,8 +15,9 @@ The first release carrying the watch is **0.33.0**; 0.32.0 contains no watch
 publication. Follow AGENTS.md's release PR procedure: bump `version` in root,
 `client/` and `watch/pyproject.toml`, both exact client dependencies (root and
 watch), run `uv lock` to update the workspace entries, and date the changelog.
-All three project versions, both exact client pins, the workspace lock entries and
-the chart version/appVersion are 0.33.0; the changelog is dated for that release.
+A release PR sets all three project versions, both exact client pins, the workspace
+lock entries and the chart version/appVersion to X.Y.Z, and dates the changelog
+for that release.
 
 Before the 0.33.0 tag, a person must:
 

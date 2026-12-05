@@ -102,7 +102,9 @@ and re-exports its objects. Its `connect` also supports archive catch-up and rem
 cursors. The examples below use the full install.
 
 To alert on rules over a stream, [`watch/`](watch/README.md) holds `streamcast-watch`,
-a subscriber built on the client alone. It is not yet released.
+a subscriber built on the client alone, first published in 0.33.0. Install it with
+`pip install streamcast-watch`, or run the image
+`ghcr.io/nhobin219/streamcast-watch:0.33.0`.
 
 ## API
 

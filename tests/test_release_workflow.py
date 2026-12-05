@@ -169,6 +169,15 @@ def test_only_the_workspace_sources_are_allowed(
     assert (result.returncode == 0) == success, result.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["cold/bin/streamcast-watch --help", "cold/bin/streamcast-watch spec --stream x"],
+)
+def test_smoke_exercises_the_installed_watch(command):
+    script = _step("smoke", "Serve and replay on a cold box")["run"]
+    assert command in script.splitlines()
+
+
 def test_the_client_publishes_before_streamcast(tmp_path):
     jobs = _workflow()["jobs"]
     assert jobs["smoke"]["needs"] == "build"
