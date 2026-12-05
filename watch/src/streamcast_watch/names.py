@@ -41,7 +41,16 @@ POD_UID: Final = "k8s.pod.uid"
 CONTAINER_NAME: Final = "k8s.container.name"
 
 IDENTITY: Final = frozenset(
-    {TARGET, RULE, NAMESPACE, SERVICE_NAME, ENDPOINT_CONDITION, POD_NAME, POD_UID, CONTAINER_NAME}
+    {
+        TARGET,
+        RULE,
+        NAMESPACE,
+        SERVICE_NAME,
+        ENDPOINT_CONDITION,
+        POD_NAME,
+        POD_UID,
+        CONTAINER_NAME,
+    }
 )
 """The attributes a notice or a log line may print for a series: the ones that
 say which Service, pod or container a number belongs to. A series keeps every

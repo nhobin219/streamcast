@@ -193,9 +193,7 @@ def _text(raw: Mapping[str, Any], field: str, *, required: bool = True) -> str |
         return None
 
     if not isinstance(value, str) or not value:
-        raise Invalid(
-            field, "is required, as text" if value is None else "is not text"
-        )
+        raise Invalid(field, "is required, as text" if value is None else "is not text")
 
     return value
 
@@ -246,8 +244,8 @@ def _match(raw: object) -> MatchDefinition:
         raise Invalid(
             "match",
             "name: is not an OpenTelemetry instrument name: "
-            f"an ASCII letter, then at most 254 letters, digits, '_', '.', '-' "
-            f"or '/'",
+            "an ASCII letter, then at most 254 letters, digits, '_', '.', '-' "
+            "or '/'",
         )
 
     service = raw.get("service")
@@ -258,9 +256,11 @@ def _match(raw: object) -> MatchDefinition:
     if not isinstance(attributes, dict):
         raise Invalid("match", "attributes: is a mapping of attribute to value")
 
-    for key, value in attributes.items():
+    for value in attributes.values():
         if not isinstance(value, str | int | float | bool):
-            raise Invalid("match", "attributes: a value is not text, a number or a boolean")
+            raise Invalid(
+                "match", "attributes: a value is not text, a number or a boolean"
+            )
 
     return MatchDefinition(
         name=metric,

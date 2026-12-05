@@ -123,7 +123,11 @@ the rule has been false for `keep_firing_for` without a break. Nothing is sent a
 while the state holds. A notice carries the rule's `says`, the values that decided it
 (which intervals breached, which series rose, the newest row's time), and the
 alerter's own view of the stream: connected or not and since when, and the last row's
-time and offset. It carries metric names and numbers only, never a row's body.
+time and offset. It carries metric names and numbers only, never a row's body. A series is named by its
+metric and the attributes that say which target, Service, pod or container it belongs
+to (`names.IDENTITY`); any other attribute belongs to the service that published the
+metric and is never repeated. A rules file that cannot be built is refused naming the
+rule and the field and the grammar it was checked against, never the value it held.
 
 A notice that cannot be delivered stays pending, in order, and is retried with backoff.
 It is never dropped. A rule's notices waiting together collapse to at most two, so an
