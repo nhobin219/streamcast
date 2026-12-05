@@ -146,7 +146,7 @@ jobs:
           include-hidden-files: false
 
   smoke:
-    name: Install both wheels and publish from the client alone
+    name: Install all three wheels and publish from the client alone
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -173,6 +173,8 @@ jobs:
         run: |
           uv venv --python 3.11 cold
           uv pip install --python cold/bin/python dist/*.whl
+          cold/bin/streamcast-watch --help
+          cold/bin/streamcast-watch spec --stream x
           cd /tmp && "$GITHUB_WORKSPACE/cold/bin/python" - <<'PY'
           import asyncio, os, tempfile
           from pathlib import Path

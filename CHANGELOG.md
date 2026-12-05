@@ -7,7 +7,7 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
-## Unreleased
+## 0.33.0 — 2026-12-05
 
 ### Added
 
@@ -66,8 +66,7 @@ there was nothing to have changed from. Everything above it is ordinary.
   publishes `ghcr.io/nhobin219/streamcast-watch` from `docker/watch.Dockerfile`, with
   native amd64 and arm64 builds joined by digest, like the broker. The watch manifest
   digest is printed in `Merge release digests` in the versioned watch image job for
-  downstream digest pins. Remove the unused `Alerter.overdue()` copy of the pending-age
-  rule; the beat boundary test also checks names imported with `from … import …`.
+  downstream digest pins.
 - **`streamcast-watch publish`, the Kubernetes publisher.** From inside a pod, every
   minute, it lists each target's pods by label and its Services' EndpointSlices and
   publishes one batch of OTel metric rows to a metrics stream:

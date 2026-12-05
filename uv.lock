@@ -2101,7 +2101,7 @@ wheels = [
 
 [[package]]
 name = "streamcast"
-version = "0.32.0"
+version = "0.33.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -2165,7 +2165,7 @@ dev = [
 
 [[package]]
 name = "streamcast-client"
-version = "0.32.0"
+version = "0.33.0"
 source = { editable = "client" }
 dependencies = [
     { name = "msgspec" },
@@ -2182,7 +2182,7 @@ requires-dist = [
 
 [[package]]
 name = "streamcast-watch"
-version = "0.32.0"
+version = "0.33.0"
 source = { editable = "watch" }
 dependencies = [
     { name = "pyyaml" },

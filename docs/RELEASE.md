@@ -6,7 +6,8 @@ checks the annotated tag message, refuses source overrides, and builds exactly t
 sdist and pure wheel of `streamcast`, `streamcast-client` and `streamcast-watch`.
 Only uv's `.gitignore` bookkeeping is ignored. The same six archives go to PyPI
 and the GitHub release. The smoke job checks the client in isolation and against
-the installed broker before publication. The `pypi` environment requires approval;
+the installed broker, and runs the installed watch CLI before publication. The `pypi`
+environment requires approval;
 PyPI trusts the workflow's OIDC identity, with no API token. The client uploads
 first so both dependents can resolve it; retries skip files already uploaded.
 
@@ -14,8 +15,8 @@ The first release carrying the watch is **0.33.0**; 0.32.0 contains no watch
 publication. Follow AGENTS.md's release PR procedure: bump `version` in root,
 `client/` and `watch/pyproject.toml`, both exact client dependencies (root and
 watch), run `uv lock` to update the workspace entries, and date the changelog.
-The publication-path PR leaves those versions at the current 0.32.0 and keeps
-Unreleased open; it does not cut a release.
+All three project versions, both exact client pins, the workspace lock entries and
+the chart version/appVersion are 0.33.0; the changelog is dated for that release.
 
 Before the 0.33.0 tag, a person must:
 
@@ -47,7 +48,13 @@ and the commit SHA:
 | `ghcr.io/nhobin219/streamcast` | Publish versioned multi-architecture image | `Merge release digests` log |
 | `ghcr.io/nhobin219/streamcast-watch` | Publish versioned multi-architecture watch image | `Merge release digests` log |
 
-`docker buildx imagetools create` prints the merged manifest digest in those logs.
+Read the index digest from `pushing sha256:… to ghcr.io/nhobin219/streamcast-watch:X.Y.Z`
+in the watch job's `Merge release digests` log. For the broker, read
+`pushing sha256:… to ghcr.io/nhobin219/streamcast:X.Y.Z` in its corresponding step.
+The `copying` lines name per-architecture or attestation manifests, not the index.
+Cross-check the top-level `Digest:` from
+`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:X.Y.Z`
+(or the broker image).
 Use that digest, rather than a per-architecture build digest, for hhr-infra's
 `…/streamcast-watch:X.Y.Z@sha256:…` pin. Only the broker has the existing serialized
 `latest` promotion; watch deployments use the version and digest. The chart keeps

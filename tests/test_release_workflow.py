@@ -281,7 +281,9 @@ def test_native_architectures_publish_by_digest(prefix, suffix):
         == ("watch-" if suffix else "") + "image-digest-${{ matrix.arch }}"
     )
     assert upload["with"]["retention-days"] == "1"
-    download = _workflow()["jobs"][f"{prefix}-image"]["steps"][0]
+    merge = _workflow()["jobs"][f"{prefix}-image"]
+    assert merge["env"]["IMAGE"] == "ghcr.io/${{ github.repository }}" + suffix
+    download = merge["steps"][0]
     assert download["with"] == {
         "pattern": ("watch-" if suffix else "") + "image-digest-*",
         "path": "digests",

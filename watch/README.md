@@ -22,7 +22,10 @@ docker run --rm ghcr.io/nhobin219/streamcast-watch:0.33.0 --help
 
 For deployment, pin the multi-arch manifest digest printed by the release's
 **Publish versioned multi-architecture watch image → Merge release digests** step:
-`ghcr.io/nhobin219/streamcast-watch:0.33.0@sha256:…`.
+read `pushing sha256:… to ghcr.io/nhobin219/streamcast-watch:X.Y.Z` for the
+index digest, not the `copying` lines. Cross-check the top-level `Digest:` from
+`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:0.33.0`,
+and pin `ghcr.io/nhobin219/streamcast-watch:0.33.0@sha256:…`.
 See [release preparation](../docs/RELEASE.md) before the first tag.
 
 Its other half is a publisher: `streamcast-watch publish` reads, from inside a
