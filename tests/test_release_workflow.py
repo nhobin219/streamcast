@@ -169,6 +169,15 @@ def test_only_the_workspace_sources_are_allowed(
     assert (result.returncode == 0) == success, result.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["cold/bin/streamcast-watch --help", "cold/bin/streamcast-watch spec --stream x"],
+)
+def test_smoke_exercises_the_installed_watch(command):
+    script = _step("smoke", "Serve and replay on a cold box")["run"]
+    assert command in script.splitlines()
+
+
 def test_the_client_publishes_before_streamcast(tmp_path):
     jobs = _workflow()["jobs"]
     assert jobs["smoke"]["needs"] == "build"
@@ -281,7 +290,9 @@ def test_native_architectures_publish_by_digest(prefix, suffix):
         == ("watch-" if suffix else "") + "image-digest-${{ matrix.arch }}"
     )
     assert upload["with"]["retention-days"] == "1"
-    download = _workflow()["jobs"][f"{prefix}-image"]["steps"][0]
+    merge = _workflow()["jobs"][f"{prefix}-image"]
+    assert merge["env"]["IMAGE"] == "ghcr.io/${{ github.repository }}" + suffix
+    download = merge["steps"][0]
     assert download["with"] == {
         "pattern": ("watch-" if suffix else "") + "image-digest-*",
         "path": "digests",

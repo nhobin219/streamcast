@@ -69,12 +69,13 @@ reference below. Archive and remote cursor keywords raise `TypeError` at the cal
 at the same version because the two share private wire modules. `streamcast`
 re-exports the same client objects; its `connect` additionally supports catch-up,
 remote cursors and their options. Broker, snapshot, inbox and outbox APIs require
-this full install. The two distributions release in lockstep with one tag and
+this full install. The three distributions release in lockstep with one tag and
 one changelog; wire compatibility remains governed by the protocol version.
 
 `streamcast-watch` (in `watch/`) is a subscriber that alerts on rules over streams,
 built on the client alone; see [Alerting on a stream](#alerting-on-a-stream-streamcast-watch).
-It is not yet released.
+First published in 0.33.0, install it with `pip install streamcast-watch` or run
+`ghcr.io/nhobin219/streamcast-watch:0.33.0`.
 
 ## `StreamHandle`
 
@@ -2672,9 +2673,11 @@ rows each rule matches (never the rows), and sends one notice when a rule starts
 hold and one when it clears, and one when a rule cannot be evaluated for long enough
 to say so. [`watch/README.md`](../watch/README.md) has the rules file and the
 reasoning. Its other command, `publish`, writes what the Kubernetes API says of a
-list of workloads to a metrics stream. It is not yet released: no release workflow
-builds `streamcast-watch` or publishes its image (`docker/watch.Dockerfile`, which CI
-builds on every pull request), and how they are published is still to be decided.
+list of workloads to a metrics stream. First published in 0.33.0, it is installed
+with `pip install streamcast-watch` (or `pip install 'streamcast-watch[aws]'` for
+SNS and CloudWatch). The release workflow publishes its image,
+`ghcr.io/nhobin219/streamcast-watch:0.33.0`, from `docker/watch.Dockerfile`, with the
+AWS extra installed; CI builds and checks it on every pull request.
 
 ```
 streamcast-watch alert --rules PATH --broker ws://HOST:PORT [--notifier log|sns]

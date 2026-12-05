@@ -62,7 +62,7 @@ test-fast *args:
 # All pre-push gates. Mirrors CI, so a green `just check` should mean a green PR.
 check: lint format-check typecheck test
 
-# Build both distributions (wheel + sdist) into dist/
+# Build all three distributions (wheel + sdist) into dist/
 build:
     uv build --all-packages
 
