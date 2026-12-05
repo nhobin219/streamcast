@@ -96,10 +96,39 @@ jobs:
 
       # Pure Python, two distributions. No build hook and nothing vendored —
       # litelink carries binaries and needs a wheel per platform; this does not.
+      # Each is built by name, never `--all-packages`: the workspace also holds
+      # `streamcast-watch`, which is not released yet, and every file in dist/
+      # is uploaded to PyPI's partition below and attached to the GitHub
+      # release.
       - name: Build
         run: |
-          uv build --all-packages
+          uv build --package streamcast
+          uv build --package streamcast-client
           ls -la dist/
+
+      # What a release carries, exactly: both distributions' sdist and wheel at
+      # the tag's version, and nothing else. The publish partition and the
+      # GitHub release both take dist/ whole, so a file here is a file shipped.
+      - name: The release carries exactly the two distributions
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          want = {
+              f"{name}-{version}{suffix}"
+              for name in ("streamcast", "streamcast_client")
+              for suffix in (".tar.gz", "-py3-none-any.whl")
+          }
+          got = {path.name for path in Path("dist").iterdir()}
+          if got != want:
+              raise SystemExit(
+                  f"dist/ must hold exactly {sorted(want)}; "
+                  f"unexpected {sorted(got - want)}, missing {sorted(want - got)}"
+              )
+          print(f"dist/ holds exactly {sorted(got)}")
+          PY
 
       - uses: actions/upload-artifact@v7
         with:
