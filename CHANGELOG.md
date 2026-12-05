@@ -9,6 +9,16 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## Unreleased
 
+### Fixed
+
+- Require litelink 0.15.2 for filename-backed uploads with bounded memory
+  (litelink#241, AGE-61). A 538,954,194-byte file exhausted the publish role
+  with 0.15.1’s whole-file read. Upload settings remain available through
+  `Storage.config`, with litelink’s defaults
+  of 4 workers and 16 MiB parts and its validation. Deployment guidance documents the
+  upstream measurement of about 618 MiB reserved address space at defaults,
+  distinct from RSS and relevant to address-space caps.
+
 ### Added
 
 - `/stats` reports completed retention age for readable streams under external

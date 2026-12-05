@@ -40,6 +40,15 @@ The memory defaults are 1 GiB for the broker, 512 MiB for seal and clean,
 one thread, with 128 MiB retention spill under `/tmp`. These are local defaults;
 size limits for your workload before using them elsewhere.
 
+litelink 0.15.2 uploads by filename with bounded memory rather than reading
+the complete file. `Storage.config` exposes its `upload_concurrency` (4) and
+`upload_part_size` (16 MiB) defaults. The
+[litelink upload review](https://github.com/nhobin219/litelink/pull/241#issuecomment-7446933762)
+measured about **618 MiB of reserved address space** during a 538,954,194-byte
+upload at defaults (VmPeak minus starting VmSize). This is address space, not
+RSS. An address-space cap such as `RLIMIT_AS` needs this additional headroom
+beyond the role’s baseline even when resident memory fits the container limit.
+
 Initialization creates the object-store namespace, generates a private token
 file, and explicitly initializes an absent registry. Re-running init preserves
 the token and leaves existing storage to the broker's identity and format checks;

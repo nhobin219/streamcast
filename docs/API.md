@@ -872,6 +872,12 @@ profile's current keys; removing the profile makes the stream observe
 Rotating keys takes effect on restart. GET returns configured `LogConfig`; it can
 differ from the configuration persisted by an existing litelink log.
 
+`Storage.config` passes `LogConfig` through to litelink, including
+`upload_concurrency` (default 4, integer 1–32) and `upload_part_size`
+(default 16 MiB, integer 5 MiB–5 GiB). `StreamHandle.open` forwards the
+stream’s storage configuration. Omitting it uses litelink’s defaults;
+existing logs use their persisted settings. litelink validates these bounds.
+
 HTTP callers never supply paths, URLs, WAL settings or credentials. Principals
 with `control.read` can see storage paths and published prefixes, including in
 profile discovery. No response includes `s3_options` or credential values.

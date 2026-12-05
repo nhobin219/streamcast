@@ -106,6 +106,11 @@ The run directory is a 16 MiB memory emptyDir; shared temporary space is an 8 Gi
 emptyDir. Both disappear with the pod. Per-role resources and both bounds are
 configurable. Read-only root filesystems leave only mounted paths writable.
 
+The publish role defaults to a 768 MiB container memory limit. The
+[deployment memory guidance](../../docs/DEPLOY.md) records litelink’s upload
+defaults and its measured 618 MiB of reserved address space, distinct from RSS;
+account for that headroom when imposing an address-space cap.
+
 Use `placement.nodeSelector`, `tolerations`, `affinity` and
 `topologySpreadConstraints` for placement. To prefer Spot with on-demand fallback,
 select a node pool that admits both capacity types and prefers Spot:
