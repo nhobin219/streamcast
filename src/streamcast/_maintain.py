@@ -873,13 +873,11 @@ def _follow(run_dir: Path, role: str, group: str, argv: list[str] | None) -> int
                 plan, error = _read_follow_plan(run_dir)
                 if plan is not None:
                     spec = plan.roles.get(name)
-                    if spec is not None:
-                        keys = {
-                            str(Path(home) / stream) for home, stream in spec.streams
-                        }
-                        seed = {
-                            key: value for key, value in seed.items() if key in keys
-                        }
+                    keys = {
+                        str(Path(home) / stream)
+                        for home, stream in (() if spec is None else spec.streams)
+                    }
+                    seed = {key: value for key, value in seed.items() if key in keys}
 
                     if (plan.streamcast, plan.litelink) != _plan.versions():
                         error = "version_mismatch"

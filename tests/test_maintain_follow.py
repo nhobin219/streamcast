@@ -638,14 +638,19 @@ def test_a_restarted_role_keeps_the_last_retention_success(run_dir, monkeypatch)
     assert _maintain.main(args(run_dir, "clean-published")) == 0
 
 
-def test_the_waiting_loop_does_not_erase_the_seed(run_dir, monkeypatch):
+@pytest.mark.parametrize("removed_group", [False, True])
+def test_the_waiting_loop_does_not_erase_the_seed(run_dir, monkeypatch, removed_group):
     current = seed_retention(run_dir)
-    _plan.write_plan(run_dir, replace(current, state="fenced"))
+    _plan.write_plan(
+        run_dir,
+        replace(current, roles={})
+        if removed_group
+        else replace(current, state="fenced"),
+    )
 
     def waiting(seconds):
-        assert status(run_dir, "clean-published").last_retain == {
-            "/data/events": _plan.Pass(10)
-        }
+        expected = {} if removed_group else {"/data/events": _plan.Pass(10)}
+        assert status(run_dir, "clean-published").last_retain == expected
         terminate()
 
     monkeypatch.setattr(_maintain.time, "sleep", waiting)
