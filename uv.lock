@@ -6,6 +6,7 @@ requires-python = ">=3.11, <3.15"
 members = [
     "streamcast",
     "streamcast-client",
+    "streamcast-watch",
 ]
 
 [[package]]
@@ -2129,6 +2130,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "ruff" },
     { name = "s3fs" },
+    { name = "streamcast-watch" },
     { name = "ty" },
 ]
 
@@ -2157,6 +2159,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.3" },
     { name = "ruff", specifier = ">=0.15.0" },
     { name = "s3fs", specifier = ">=2024.6.0" },
+    { name = "streamcast-watch", editable = "watch" },
     { name = "ty", specifier = ">=0.0.15" },
 ]
 
@@ -2176,6 +2179,28 @@ requires-dist = [
     { name = "opentelemetry-api", specifier = ">=1.30.0,<2" },
     { name = "websockets", specifier = ">=14,<18" },
 ]
+
+[[package]]
+name = "streamcast-watch"
+version = "0.32.0"
+source = { editable = "watch" }
+dependencies = [
+    { name = "pyyaml" },
+    { name = "streamcast-client" },
+]
+
+[package.optional-dependencies]
+aws = [
+    { name = "boto3" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.34.41" },
+    { name = "pyyaml", specifier = ">=6.0.1" },
+    { name = "streamcast-client", editable = "client" },
+]
+provides-extras = ["aws"]
 
 [[package]]
 name = "strictyaml"

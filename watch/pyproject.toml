@@ -1,0 +1,47 @@
+[project]
+name = "streamcast-watch"
+version = "0.32.0"
+description = "Alert on rules over streamcast streams: a subscriber that keeps a bounded cache in memory, never a second copy."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11,<3.15"
+authors = [{ name = "Nico Bautista Hobin", email = "nico@penca.io" }]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Monitoring",
+    "Typing :: Typed",
+]
+dependencies = [
+    # The subscriber end only: the watch reads streams over a socket and
+    # never opens a log, so it takes the light client rather than the
+    # broker's ~124 MB of storage dependencies. Exact, at this repository's
+    # version, as the full distribution pins it: the three are released
+    # together and tested together.
+    "streamcast-client==0.32.0",
+    # The rules file. `safe_load` only, which every 6.x has; 6.0.1 is the
+    # first that builds on the Cython this floor of Python resolves.
+    "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+# The AWS notifier and liveness seams (`streamcast_watch.aws`, the only module
+# that imports boto3, which lands with them). 1.34.41 is the first boto3 whose
+# default credential chain reads EKS Pod Identity.
+aws = ["boto3>=1.34.41"]
+
+[project.scripts]
+streamcast-watch = "streamcast_watch.cli:main"
+
+[project.urls]
+Source = "https://github.com/nhobin219/streamcast"
+Documentation = "https://github.com/nhobin219/streamcast/blob/main/watch/README.md"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "src"
+module-name = "streamcast_watch"

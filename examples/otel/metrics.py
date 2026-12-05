@@ -42,6 +42,7 @@ from opentelemetry.sdk.metrics.export import (
     MetricExportResult,
     Sum,
 )
+from streamcast_watch import otel
 
 from examples.otel import common
 
@@ -50,75 +51,9 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.metrics.export import MetricsData
 
 
-def _list_of(items: dict[str, Any]) -> dict[str, Any]:
-    return {"type": ["array", "null"], "items": items}
-
-
-def _struct(properties: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "type": ["object", "null"],
-        "properties": properties,
-        "required": [],
-        "additionalProperties": False,
-    }
-
-
-COUNTS = _list_of({"type": "integer"})
-BUCKETS = _struct(
-    {
-        "offset": {"type": ["integer", "null"], "format": "int32"},
-        "bucket_counts": COUNTS,
-    }
-)
-"""One side of an exponential histogram: counts from bucket `offset` up."""
-
-SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "time_unix_nano": {"type": "integer"},
-        "start_time_unix_nano": {"type": ["integer", "null"]},
-        "service": {"type": ["string", "null"]},
-        "name": {"type": "string"},
-        "description": {"type": ["string", "null"]},
-        "unit": {"type": ["string", "null"]},
-        "type": {"type": "string"},
-        "temporality": {"type": ["integer", "null"], "format": "int32"},
-        "is_monotonic": {"type": ["boolean", "null"]},
-        "attributes": common.ATTRIBUTES,
-        # A sum or a gauge: exactly one of the two.
-        "value_int": {"type": ["integer", "null"]},
-        "value_double": {"type": ["number", "null"]},
-        # A histogram, either kind.
-        "count": {"type": ["integer", "null"]},
-        "sum": {"type": ["number", "null"]},
-        "min": {"type": ["number", "null"]},
-        "max": {"type": ["number", "null"]},
-        # An explicit-bucket histogram: `len(bounds) + 1` counts.
-        "bucket_counts": COUNTS,
-        "explicit_bounds": _list_of({"type": "number"}),
-        # An exponential histogram.
-        "scale": {"type": ["integer", "null"], "format": "int32"},
-        "zero_count": {"type": ["integer", "null"]},
-        "positive": BUCKETS,
-        "negative": BUCKETS,
-        "flags": {"type": ["integer", "null"], "format": "int32"},
-        "exemplars": _list_of(
-            _struct(
-                {
-                    "time_unix_nano": {"type": ["integer", "null"]},
-                    "value_int": {"type": ["integer", "null"]},
-                    "value_double": {"type": ["number", "null"]},
-                    "trace_id": common.TRACE_ID,
-                    "span_id": common.SPAN_ID,
-                    "filtered_attributes": common.ATTRIBUTES,
-                }
-            )
-        ),
-        "scope": common.SCOPE,
-        "resource": common.ATTRIBUTES,
-    },
-    "required": ["time_unix_nano", "name", "type"],
-}
+SCHEMA: dict[str, Any] = otel.METRICS_SCHEMA
+"""The stream's schema, from its one home in `streamcast_watch.otel`, which the
+watch's alerter reads and its `spec` command declares."""
 
 DELTA = 1
 CUMULATIVE = 2

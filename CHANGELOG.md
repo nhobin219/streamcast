@@ -7,6 +7,65 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Added
+
+- **`streamcast-watch`, a subscriber that alerts on stream rules** (`watch/`, a third
+  distribution in the workspace, built on `streamcast-client` and PyYAML only). Each
+  `Follower` replays a bounded window of a stream (`replay_rows`, 5,000 offsets below
+  the greeting's `end_offset`). It is filtered on the broker to the metric names its
+  rules read, then follows live. After a drop it resumes at the next offset, and
+  never below the replay's `ReplayEnd` mark, so a resume after a filtered replay that
+  matched nothing does not scan it again. The seed is the resume point from the moment
+  it is chosen, and the point moves only past a delivered row or to the mark, so a drop
+  at any moment, before the greeting included, skips and repeats no row. A refused
+  resume (`ahead`, `too_old`, `evicted`) replays a bounded window again. The `Window`
+  cache is memory only, holds no rows, and is rebuilt from the stream on every start:
+  a cache, not a second copy. Each rule keeps its own evidence of the rows it matches:
+  `Stale` one number, the newest `min(streamcast_ts, receipt)`; `Threshold`, per
+  series, a ring of `period`-aligned buckets of `min`, `max` and `last` by
+  `time_unix_nano`, at most `max_series` (64) series and `max_buckets` (256) buckets
+  each, so no rule's traffic can touch another's evidence and nothing is evicted.
+  Completeness is tracked per stream on the observation clock, between a `low` edge
+  (the rows below a seed) and `high = max_at − 2·max_skew` (the rows not yet
+  delivered), from broker stamps with `max_skew` (15 s) counted twice; every row is
+  checked against it, and a row beyond it is a clock fault, not evidence. A threshold
+  is BREACH, OK only on complete evidence within `max_lag` (300 s), or UNKNOWN;
+  UNKNOWN keeps a firing rule firing and restarts its clear timer, and after
+  `unknown_after` (20) evaluations sends one `[UNKNOWN]` naming the cause, then one
+  `[EVALUABLE]` when the rule can be decided again. A rule whose ring needs more than
+  `max_buckets` is refused at load. No log line or notice holds a row or a
+  frame; a failure is named by its kind. Rules are a `Rule` base class with `Stale`
+  and `Threshold` subclasses, loaded from one YAML file that is checked whole at
+  start. The check refuses an unknown kind, a duplicate
+  name, `points` outside `1..of`, a duration that is not above zero, an unknown key,
+  and a metric name outside OpenTelemetry's instrument name syntax. Each refusal names
+  the rule and the field and the fixed grammar, and never repeats the refused value. Any well-formed metric name is accepted: `names` holds the
+  watch's own names and is not an allow-list, so a service publishing its own metrics
+  is alertable with rule entries alone.
+  **Absence alerts:** `Stale` ages a series from the later of its newest
+  `streamcast_ts` and the alerter's start. A broker that is down, a follower that
+  cannot connect and an alerter restarted with nothing to replay therefore all read
+  as stale after the rule's period. The `Alerter` evaluates every 15 s and sends one
+  ALARM and one OK per state change, the OK after `keep_firing_for` (5m) of unbroken
+  OK. A notice that fails is retried with backoff and never dropped. The
+  `Notifier` and `Liveness` seams have `LogNotifier` and `NoLiveness` only; the
+  `aws` extra (`boto3>=1.34.41`) is declared for their AWS implementations, which come
+  next. The CLI is `streamcast-watch alert --rules PATH --broker URI --notifier log`
+  and `spec --stream NAME`. It is not released yet: the Kubernetes publisher, the AWS seams and
+  the image come next, and the release follows them.
+- **The OTel metrics schema has one home**, `streamcast_watch.otel.METRICS_SCHEMA`,
+  with the `AnyValue`, attribute, id and scope pieces it shares with the log and span
+  schemas. `examples/otel/metrics.py` and `common.py` import it rather than keeping a
+  copy; the schema is unchanged. The dev group installs `streamcast-watch` from the
+  workspace, so a release's allowed `[tool.uv.sources]` now includes
+  `streamcast-watch = { workspace = true }` beside the client's. **A release still
+  carries exactly `streamcast` and `streamcast-client`:** `release.yml` builds each by
+  name and refuses a `dist/` holding anything else (uv's own `.gitignore` there is the
+  one file it expects and ignores, by name), so the watch is neither uploaded to
+  PyPI nor attached to the GitHub release until its own release wiring lands.
+
 ## 0.32.0 — 2026-12-05
 
 ### Added

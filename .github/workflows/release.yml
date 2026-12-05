@@ -68,18 +68,25 @@ jobs:
           fi
           echo "tag reads \"$want\""
 
-      # The client workspace source builds the two distributions together.
-      # Other overrides can test dependencies different from the published
-      # floors while leaving no trace in wheel metadata, so refuse them.
-      - name: Only the client workspace source is allowed
+      # The workspace sources build the distributions together: the client,
+      # which streamcast pins, and the watch, which only the dev group names
+      # (uv requires a source for a workspace member it depends on). Other
+      # overrides can test dependencies different from the published floors
+      # while leaving no trace in wheel metadata, so refuse them.
+      - name: Only the workspace sources are allowed
         run: |
           python3 - <<'PY'
           import tomllib
           from pathlib import Path
 
+          workspace = {"workspace": True}
           for path, allowed in (
-              ("pyproject.toml", {"streamcast-client": {"workspace": True}}),
+              (
+                  "pyproject.toml",
+                  {"streamcast-client": workspace, "streamcast-watch": workspace},
+              ),
               ("client/pyproject.toml", {}),
+              ("watch/pyproject.toml", {}),
           ):
               project = tomllib.loads(Path(path).read_text())
               sources = project.get("tool", {}).get("uv", {}).get("sources", {})
@@ -89,15 +96,55 @@ jobs:
 
       # Pure Python, two distributions. No build hook and nothing vendored —
       # litelink carries binaries and needs a wheel per platform; this does not.
+      # Each is built by name, never `--all-packages`: the workspace also holds
+      # `streamcast-watch`, which is not released yet, and every file in dist/
+      # is uploaded to PyPI's partition below and attached to the GitHub
+      # release.
       - name: Build
         run: |
-          uv build --all-packages
+          uv build --package streamcast
+          uv build --package streamcast-client
           ls -la dist/
+
+      # What a release carries, exactly: both distributions' sdist and wheel at
+      # the tag's version, and nothing else. The publish partition and the
+      # GitHub release both take dist/ whole, so a file here is a file shipped.
+      #
+      # One file is expected and ignored, by name: `.gitignore` (containing
+      # `*`), which uv writes into the output directory beside what it builds
+      # (uv 0.13.1; `tests/test_release_workflow.py` runs the real build). It
+      # is never shipped: the upload below sets `include-hidden-files: false`
+      # (its default) and says so, and the shell globs that move and attach
+      # `dist/*` skip a dotfile. Any other file, hidden or not, still fails.
+      - name: The release carries exactly the two distributions
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          want = {
+              f"{name}-{version}{suffix}"
+              for name in ("streamcast", "streamcast_client")
+              for suffix in (".tar.gz", "-py3-none-any.whl")
+          }
+          uv_bookkeeping = ".gitignore"
+          got = {
+              path.name for path in Path("dist").iterdir() if path.name != uv_bookkeeping
+          }
+          if got != want:
+              raise SystemExit(
+                  f"dist/ must hold exactly {sorted(want)}; "
+                  f"unexpected {sorted(got - want)}, missing {sorted(want - got)}"
+              )
+          print(f"dist/ holds exactly {sorted(got)}")
+          PY
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
+          include-hidden-files: false
 
   smoke:
     name: Install both wheels and publish from the client alone

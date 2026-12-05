@@ -72,6 +72,10 @@ remote cursors and their options. Broker, snapshot, inbox and outbox APIs requir
 this full install. The two distributions release in lockstep with one tag and
 one changelog; wire compatibility remains governed by the protocol version.
 
+`streamcast-watch` (in `watch/`) is a subscriber that alerts on rules over streams,
+built on the client alone; see [Alerting on a stream](#alerting-on-a-stream-streamcast-watch).
+It is not yet released.
+
 ## `StreamHandle`
 
 ```python
@@ -2658,3 +2662,98 @@ file leaves supervision running and causes that probe to fail. The chart uses
 this probe for container liveness; the supervisor itself runs under tini.
 See [the chart requirements](../charts/streamcast/README.md) for kubelet settings
 and the limits of readiness isolation.
+
+## Alerting on a stream: `streamcast-watch`
+
+`streamcast-watch` is a separate distribution under `watch/`. It depends on
+`streamcast-client` at the same version and on PyYAML, never on the broker. It
+follows the streams a rules file names, keeps in memory a bounded reduction of the
+rows each rule matches (never the rows), and sends one notice when a rule starts to
+hold and one when it clears, and one when a rule cannot be evaluated for long enough
+to say so. [`watch/README.md`](../watch/README.md) has the rules file and the
+reasoning. It is not yet released: `streamcast-watch` ships with the release after the
+Kubernetes publisher and the AWS seams land.
+
+```
+streamcast-watch alert --rules PATH --broker ws://HOST:PORT [--notifier log]
+streamcast-watch spec --stream NAME
+```
+
+`alert` checks the whole rules file and builds its rules before it connects. A file it
+cannot build, a threshold whose ring needs more than `max_buckets` included, exits
+with status 2 and names the rule and the field. It then follows `<broker>/<stream>`
+for each stream the rules name and evaluates every 15 seconds until SIGTERM. `spec`
+prints `{"NAME": {"name": "NAME", "schema": ...}}` with
+`streamcast_watch.otel.METRICS_SCHEMA`, the OTel metrics schema's one home, which
+`examples/otel/` also imports.
+
+```python
+streamcast_watch.RulesFile.load(path) -> RulesFile          # raises RulesError
+streamcast_watch.build_rules(rules_file, settings) -> list[Rule]  # the one factory
+streamcast_watch.build_windows(rules, settings, started) -> dict[str, Window]
+streamcast_watch.Follower(uri, window, names, settings, *, clock=time.time,
+                          connect=streamcast_client.connect, sleep=asyncio.sleep)
+streamcast_watch.Alerter(rules, windows, views, notifier, liveness, settings, *,
+                         clock=time.time, sleep=asyncio.sleep)
+streamcast_watch.Settings(replay_rows=5_000, max_skew=15.0, max_lag=300.0,
+                          unknown_after=20, max_series=64, max_buckets=256,
+                          evaluate_every=15.0, backoff_min=1.0, backoff_max=30.0,
+                          retry_max=120.0, beat_every=60.0, overdue=120.0)
+streamcast_watch.Window(watched, *, max_skew, max_lag, started)
+streamcast_watch.Watched(rule, match, evidence)
+```
+
+- **`Follower.run()`** seeds a bounded replay at `max(EARLIEST, end_offset -
+  replay_rows)` from a live-only subscribe's greeting, subscribes with
+  `where={"name": [...]}` and `control={"replay_end"}`, and follows live. The seed
+  is its resume point from the moment it is chosen; the point then moves only to
+  the row after one delivered, or up to a `ReplayEnd` mark's `end_offset`. After a
+  drop at any moment it resumes there and never probes again, so it skips and
+  repeats no row. A refused resume (`ahead`, `too_old`, `evicted`) seeds again. It
+  never returns or raises on a broker's refusal or a network error, never logs an
+  exception's text, a close reason or a frame, and never uses `catch_up`.
+- **`Follower.run()`** also tells its window `new_epoch(seeded=…)` at every
+  subscription accepted at a new seed (the first, and each after a refusal), seeded
+  unless the seed is `EARLIEST`; every live-only subscription to a stream without a
+  log is a seeded epoch. A resume after a drop says nothing.
+- **`Window`** holds, for each rule on its stream, the `Evidence` that rule declared
+  (`Rule.evidence(settings)`), and routes each delivered row only to the rules whose
+  `match` takes it: **`Newest`**, one number (`stale`: the newest matching
+  `min(streamcast_ts, receipt)`), or **`Buckets`** (`threshold`: per series, a ring of
+  `period`-aligned buckets of `min`, `max` and `last` by `time_unix_nano`, at most
+  `max_series` series, pruned by bucket index). Its **`Coverage`** is four numbers:
+  `epoch`, `low`, `max_at` and `high = max_at − 2·max_skew`; every row observed after
+  `low` and before `high` has been delivered. `add` checks every row against
+  `max_skew` three ways (publisher against broker, broker ahead of receipt, broker
+  stepping back); a row that fails is not reduced and the rules it reaches are
+  undecidable for one ring span. A row without `streamcast_ts` is dropped. `live` says
+  whether the follower is past its replay, for `describe` only. Nothing is written to
+  disk.
+- **`Rule`** is abstract: `name`, `stream`, `match` (`Match`: metric name, optional
+  service, attribute equalities), `says`, `keep_firing_for`, `evidence(settings)`,
+  and `holds(window, now) -> Finding`, whose `verdict` is a **`Verdict`**: `BREACH`,
+  `OK` or `UNKNOWN`, with `reasons` for UNKNOWN. A subclass registered with
+  `@register("kind")` is a `kind:` in rules files. **`Stale`** is BREACH when no
+  matching row was taken within `after`, measured from the window's start until one
+  arrives, else OK; never UNKNOWN. **`Threshold`** reads two windows of `of` buckets,
+  one ending with the bucket holding `now` and one ending at the last full bucket
+  before `min(now, high)`. It is BREACH when either has `points` breach buckets (a
+  bucket breaches on held rows for `min below` and `max above`, and otherwise only
+  when complete); OK when the settled one has fewer than `points` breach and unknown
+  buckets and `now − high <= max_lag`; otherwise UNKNOWN, naming the cause: the
+  replay's seed, the series cap, a clock fault, or no row past `max_lag`. A rule
+  whose ring (`of + 3 + ⌈max_lag/period⌉ + ⌈2·max_skew/period⌉`) exceeds
+  `max_buckets` is refused at load. A `match` name is any OpenTelemetry instrument
+  name (`streamcast_watch.otel.METRIC_NAME`).
+- **`Alerter.tick(now)`** evaluates every rule and moves each between OK and
+  FIRING: one ALARM on BREACH, then one OK after `keep_firing_for` of unbroken OK.
+  UNKNOWN sends nothing, keeps FIRING, and restarts that timer; after
+  `unknown_after` UNKNOWN evaluations in a row it sends one `[UNKNOWN]`, and the next
+  BREACH or OK one `[EVALUABLE]`. At most four notices per rule wait. It
+  delivers pending notices in order and beats liveness at most every `beat_every`,
+  and not while a notice has waited longer than `overdue`. `run()` ticks every
+  `evaluate_every`.
+- **`Notifier`**: `async send(notice: Notice) -> None`, raising `NotifyFailed`,
+  whose message names a status and never a body. `LogNotifier` logs.
+  **`Liveness`**: `async beat(now) -> None`; `NoLiveness` does nothing.
+

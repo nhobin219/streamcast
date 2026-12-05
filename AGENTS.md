@@ -325,6 +325,19 @@ client/src/streamcast_client/
     _publish.py     publish, Publication — the producer end, over a socket
     _metrics.py     OpenTelemetry API instruments, without an SDK
     _tasks.py       bounded task lifetime and worker coordination
+watch/src/streamcast_watch/
+    otel.py         the OTel metrics schema's one home; examples/otel imports it
+    names.py        the metric names the watch publishes; not an allow-list for rules
+    window.py       Window — each rule's evidence of a stream (Newest, per-series
+                    Buckets), bounded, and the stream's Coverage in observation time
+    follow.py       Follower — bounded replay, then live, resume after a drop
+    rules.py        Rule, Stale, Threshold, Match, Verdict, Finding, the kind registry
+    config.py       the rules file checked into frozen definitions, Settings,
+                    and build_rules, the one factory
+    alerter.py      Alerter — evaluation, per-rule state, pending notices
+    notify.py       Notifier, Notice, NotifyFailed, LogNotifier
+    liveness.py     Liveness, NoLiveness — the alerter's beat to an outside check
+    cli.py          streamcast-watch alert | spec
 src/streamcast/
     _stream.py      StreamHandle — offsets, fan-out, the subscribe partition
     _writer.py      the durable append on a writer thread per stream, and group commit

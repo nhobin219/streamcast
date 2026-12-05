@@ -1,8 +1,10 @@
 """Exercise release guards and shell steps offline; nothing is published."""
 
 import json
+import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -95,41 +97,63 @@ def test_both_versions_must_match_the_tag(tmp_path, root, client, pin, success):
     assert (result.returncode == 0) == success, result.stderr
 
 
+BOTH = (
+    "streamcast-client = { workspace = true }\nstreamcast-watch = { workspace = true }"
+)
+
+
 @pytest.mark.parametrize(
-    ("sources", "client_sources", "success"),
+    ("sources", "client_sources", "watch_sources", "success"),
     [
-        ("streamcast-client = { workspace = true }", "", True),
+        (BOTH, "", "", True),
+        (f'{BOTH}\nlitelink = {{ path = "../litelink" }}', "", "", False),
         (
-            'streamcast-client = { workspace = true }\nlitelink = { path = "../litelink" }',
+            f'{BOTH}\nlitelink = {{ git = "https://example.com/litelink" }}',
+            "",
             "",
             False,
         ),
         (
-            'streamcast-client = { workspace = true }\nlitelink = { git = "https://example.com/litelink" }',
+            'streamcast-client = { path = "client" }\n'
+            "streamcast-watch = { workspace = true }",
+            "",
             "",
             False,
         ),
-        ('streamcast-client = { path = "client" }', "", False),
-        ("streamcast-client = { workspace = true, editable = true }", "", False),
-        ("streamcast-client = { workspace = false }", "", False),
-        ("", "", False),
         (
-            "streamcast-client = { workspace = true }",
-            'msgspec = { path = "../msgspec" }',
+            "streamcast-client = { workspace = true }\n"
+            'streamcast-watch = { path = "watch" }',
+            "",
+            "",
             False,
         ),
+        (
+            "streamcast-client = { workspace = true, editable = true }\n"
+            "streamcast-watch = { workspace = true }",
+            "",
+            "",
+            False,
+        ),
+        ("streamcast-client = { workspace = true }", "", "", False),
+        ("", "", "", False),
+        (BOTH, 'msgspec = { path = "../msgspec" }', "", False),
+        (BOTH, "", 'pyyaml = { path = "../pyyaml" }', False),
     ],
 )
-def test_only_the_workspace_source_is_allowed(
-    tmp_path, sources, client_sources, success
+def test_only_the_workspace_sources_are_allowed(
+    tmp_path, sources, client_sources, watch_sources, success
 ):
-    name = "Only the client workspace source is allowed"
+    name = "Only the workspace sources are allowed"
     steps = _workflow()["jobs"]["build"]["steps"]
     assert steps.index(_step("build", name)) < steps.index(_step("build", "Build"))
     (tmp_path / "pyproject.toml").write_text(f"[tool.uv.sources]\n{sources}\n")
     (tmp_path / "client").mkdir()
     (tmp_path / "client/pyproject.toml").write_text(
         f"[tool.uv.sources]\n{client_sources}\n"
+    )
+    (tmp_path / "watch").mkdir()
+    (tmp_path / "watch/pyproject.toml").write_text(
+        f"[tool.uv.sources]\n{watch_sources}\n"
     )
     result, _ = _run(tmp_path, "build", name, {})
     assert (result.returncode == 0) == success, result.stderr
@@ -375,4 +399,242 @@ def test_chart_push_uses_versioned_archive_and_password_stdin(tmp_path):
                 "oci://ghcr.io/example/charts",
             ],
         ),
+    ]
+
+
+# What `uv build` wrote to dist/ for each selection, measured on this workspace
+# with uv 0.13.1 (`uv build --all-packages` and `--package NAME`, offline):
+# every member's sdist and pure wheel, and uv's own `.gitignore` containing `*`
+# in the output directory. The fake writes the same, so the steps after `Build`
+# see what the real tool leaves; `test_the_guard_accepts_a_real_uv_build`
+# runs the real tool and says when the fake has drifted from it.
+_FAKE_UV = """\
+import json, os, sys
+from pathlib import Path
+
+with Path(os.environ["CALLS"]).open("a") as trace:
+    trace.write(json.dumps(["uv", *sys.argv[1:]]) + "\\n")
+
+members = {
+    "streamcast": "streamcast",
+    "streamcast-client": "streamcast_client",
+    "streamcast-watch": "streamcast_watch",
+}
+args = sys.argv[1:]
+if args[:1] != ["build"]:
+    raise SystemExit("unexpected uv invocation")
+if "--all-packages" in args:
+    chosen = list(members)
+elif "--package" in args:
+    chosen = [args[args.index("--package") + 1]]
+else:
+    chosen = ["streamcast"]
+version = os.environ["GITHUB_REF_NAME"][1:]
+Path("dist").mkdir(exist_ok=True)
+Path("dist/.gitignore").write_text("*\\n")
+for name in chosen:
+    for suffix in (".tar.gz", "-py3-none-any.whl"):
+        (Path("dist") / f"{members[name]}-{version}{suffix}").write_text("")
+"""
+
+_FAKE_GH = """\
+import json, os, sys
+from pathlib import Path
+
+with Path(os.environ["CALLS"]).open("a") as trace:
+    trace.write(json.dumps(["gh", *sys.argv[1:]]) + "\\n")
+"""
+
+
+def _steps_in_one_checkout(
+    tmp_path, scripts, tag="v0.31.0", *, real_uv=False, checkout=None
+):
+    """Run several steps' scripts in order in one directory, as one job's
+    checkout and its downloaded artifact; returns each result and the calls
+    the fake `uv` (the real one, with `real_uv`) and `gh` received. The steps
+    run in `checkout`, `tmp_path` unless given; the tools and the trace stay
+    in `tmp_path`, outside a tree that is built."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    tools = [("gh", _FAKE_GH)] if real_uv else [("uv", _FAKE_UV), ("gh", _FAKE_GH)]
+    for tool, source in tools:
+        (bin_dir / tool).write_text(f"#!{sys.executable}\n{source}")
+        (bin_dir / tool).chmod(0o755)
+
+    if real_uv:
+        (bin_dir / "uv").symlink_to(shutil.which("uv") or "uv-is-not-installed")
+
+    calls = tmp_path / "calls.jsonl"
+    calls.touch()
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GITHUB_REF_NAME": tag,
+        "CALLS": str(calls),
+    }
+    if real_uv:
+        # uv builds from its bundled backend, so offline and with an empty cache.
+        env |= {
+            "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+            "UV_OFFLINE": "1",
+            "UV_PYTHON": sys.executable,
+        }
+
+    results = [
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=checkout or tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60 if real_uv else 10,
+        )
+        for script in scripts
+    ]
+    return results, [json.loads(line) for line in calls.read_text().splitlines()]
+
+
+GUARD = "The release carries exactly the two distributions"
+RELEASED = [
+    "dist/streamcast-0.31.0-py3-none-any.whl",
+    "dist/streamcast-0.31.0.tar.gz",
+    "dist/streamcast_client-0.31.0-py3-none-any.whl",
+    "dist/streamcast_client-0.31.0.tar.gz",
+]
+
+
+def test_the_github_release_attaches_exactly_the_two_distributions(tmp_path):
+    """The build job's steps from `Build` to the artifact, then the GitHub
+    release's `gh release create`, in one directory: the release attaches
+    the two distributions' sdist and wheel, and nothing from the watch,
+    which is in the workspace and not released. Falsified by building with
+    `uv build --all-packages` again: the guard refused the watch's two files,
+    and with the guard made a no-op, `gh` was handed all six."""
+    steps = _workflow()["jobs"]["build"]["steps"]
+    names = [step.get("name") for step in steps]
+    assert names.index("Build") < names.index(GUARD)
+    assert names.index(GUARD) < next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload")
+    )
+    release = next(
+        s
+        for s in _workflow()["jobs"]["github-release"]["steps"]
+        if "gh release create" in s.get("run", "")
+    )
+    results, calls = _steps_in_one_checkout(
+        tmp_path,
+        [_step("build", "Build")["run"], _step("build", GUARD)["run"], release["run"]],
+    )
+    assert calls[-1] == [
+        "gh",
+        "release",
+        "create",
+        "v0.31.0",
+        *RELEASED,
+        "--notes-file",
+        "notes.md",
+        "--verify-tag",
+    ]
+    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
+    assert all(call[0] == "uv" and "--all-packages" not in call for call in calls[:-1])
+
+
+@pytest.mark.parametrize(
+    ("files", "success"),
+    [
+        ([Path(f).name for f in RELEASED], True),
+        (
+            [
+                *(Path(f).name for f in RELEASED),
+                "streamcast_watch-0.31.0-py3-none-any.whl",
+            ],
+            False,
+        ),
+        ([Path(f).name for f in RELEASED][1:], False),
+        ([Path(f).name.replace("0.31.0", "0.30.3") for f in RELEASED], False),
+        (
+            [*(Path(f).name for f in RELEASED), "streamcast-0.31.0-cp311-abi3.whl"],
+            False,
+        ),
+        ([*(Path(f).name for f in RELEASED), ".gitignore"], True),
+        ([*(Path(f).name for f in RELEASED[:3]), ".gitignore"], False),
+        ([*(Path(f).name for f in RELEASED), ".gitignore", ".DS_Store"], False),
+        (
+            [
+                *(Path(f).name for f in RELEASED),
+                ".gitignore",
+                "streamcast_watch-0.31.0.tar.gz",
+            ],
+            False,
+        ),
+    ],
+    ids=[
+        "exactly-two",
+        "watch-wheel",
+        "missing-one",
+        "wrong-version",
+        "extra-wheel",
+        "uv-gitignore",
+        "uv-gitignore-is-not-an-archive",
+        "other-dotfile",
+        "uv-gitignore-and-watch",
+    ],
+)
+def test_the_dist_guard_refuses_anything_else(tmp_path, files, success):
+    (tmp_path / "dist").mkdir()
+    for name in files:
+        (tmp_path / "dist" / name).write_text("")
+
+    (result,), _ = _steps_in_one_checkout(tmp_path, [_step("build", GUARD)["run"]])
+    assert (result.returncode == 0) == success, result.stderr
+
+
+def test_the_guard_accepts_a_real_uv_build(tmp_path):
+    """The build job's `Build` step, the guard and the GitHub release's
+    `gh release create`, with the real `uv` in a copy of this checkout. uv
+    writes its own `.gitignore` into dist/, which a fake uv once left out, and
+    the guard that refused it would have stopped the next release before the
+    upload. The tag is this tree's version, so the archives have the names the
+    guard wants; the release attaches the four archives and not the bookkeeping."""
+    root = WORKFLOW.parents[2]
+    checkout = tmp_path / "checkout"
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True
+    ).stdout
+    for name in filter(None, tracked.decode().split("\0")):
+        if (root / name).is_file():
+            (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root / name, checkout / name)
+
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    release = next(
+        s
+        for s in _workflow()["jobs"]["github-release"]["steps"]
+        if "gh release create" in s.get("run", "")
+    )
+    results, calls = _steps_in_one_checkout(
+        tmp_path,
+        [_step("build", "Build")["run"], _step("build", GUARD)["run"], release["run"]],
+        tag=f"v{version}",
+        real_uv=True,
+        checkout=checkout,
+    )
+    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
+    assert (checkout / "dist/.gitignore").is_file(), (
+        "uv no longer writes its .gitignore"
+    )
+    assert calls == [
+        [
+            "gh",
+            "release",
+            "create",
+            f"v{version}",
+            f"dist/streamcast-{version}-py3-none-any.whl",
+            f"dist/streamcast-{version}.tar.gz",
+            f"dist/streamcast_client-{version}-py3-none-any.whl",
+            f"dist/streamcast_client-{version}.tar.gz",
+            "--notes-file",
+            "notes.md",
+            "--verify-tag",
+        ]
     ]

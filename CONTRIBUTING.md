@@ -45,7 +45,10 @@ uv sync --reinstall-package litelink
 A release allows only `streamcast-client = { workspace = true }` in the root's
 `[tool.uv.sources]`, to build both distributions together. Remove temporary sources
 and extra build variables and raise the floor once the litelink release is on PyPI;
-the client project carries no source overrides.
+the client project carries no source overrides. The root's
+`streamcast-watch = { workspace = true }` is allowed beside it: the dev group installs
+the watch (`watch/`) from the workspace, and uv requires a source for a workspace
+member it depends on. The watch project carries no source overrides either.
 
 ## Commits
 
@@ -58,7 +61,7 @@ same commit if you genuinely need it:
 
 types   feat fix refactor perf test docs build chore
 scopes  catchup ci client cursor deps errors examples log maintain protocol
-        replay replicate schema server spec stream subscriber
+        replay replicate schema server spec stream subscriber watch
 ```
 
 Write the body for someone reading `git log` in a year: what was wrong, why this fix and
