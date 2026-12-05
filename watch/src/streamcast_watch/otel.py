@@ -192,3 +192,30 @@ def number(row: Mapping[str, Any]) -> float | None:
         return float(row["value_double"])
 
     return None
+
+
+def point(
+    name: str,
+    value: int,
+    *,
+    at: float,
+    service: str,
+    attributes: Mapping[str, str] | None = None,
+    kind: str = "gauge",
+    temporality: int | None = None,
+    is_monotonic: bool | None = None,
+) -> dict[str, Any]:
+    """One integer data point as a `METRICS_SCHEMA` row, observed at `at`
+    (seconds since the epoch), with text attributes."""
+    return {
+        "time_unix_nano": int(at * 1e9),
+        "service": service,
+        "name": name,
+        "type": kind,
+        "temporality": temporality,
+        "is_monotonic": is_monotonic,
+        "attributes": {
+            key: {"string_value": text} for key, text in (attributes or {}).items()
+        },
+        "value_int": value,
+    }

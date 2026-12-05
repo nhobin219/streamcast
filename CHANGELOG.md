@@ -65,6 +65,45 @@ there was nothing to have changed from. Everything above it is ordinary.
   name and refuses a `dist/` holding anything else (uv's own `.gitignore` there is the
   one file it expects and ignores, by name), so the watch is neither uploaded to
   PyPI nor attached to the GitHub release until its own release wiring lands.
+- **`streamcast-watch publish`, the Kubernetes publisher.** From inside a pod, every
+  minute, it lists each target's pods by label and its Services' EndpointSlices and
+  publishes one batch of OTel metric rows to a metrics stream:
+  `watch.target.serving` (1 when a pod matched and every listed Service has a ready
+  endpoint), `k8s.service.endpoint.count`, `k8s.container.restart.count` (from
+  `initContainerStatuses` too, where native sidecars restart), and `watch.heartbeat`,
+  sent only when every target was read, so an unreadable target (an RBAC 403) reads
+  as a silent watch. Its targets file is checked whole at start against Kubernetes'
+  name and label grammar. `KubeApi` reads the API with the mounted token, re-read per
+  request, and the mounted CA, which it requires; it only ever sends `GET`, and its
+  Role needs `get`/`list` on `pods` and `list` on `endpointslices`, nothing else.
+  Nothing is buffered while the broker is away, a drop is logged once by its kind, and
+  each iteration is cut at 45 s.
+- **The AWS seam, `streamcast_watch.aws`, behind the `aws` extra and the only module
+  that imports boto3:** `SnsNotifier` (`alert --notifier sns --topic-arn ARN`, needing
+  `sns:Publish` on that topic) and `CloudWatchLiveness` (`--liveness cloudwatch`,
+  `Watch/Alerter` `Alive = 1` with `Alerter = sortie`, needing
+  `cloudwatch:PutMetricData`). A failure leaves the seam as the error's class and HTTP
+  status, never AWS's message, and no log line holds the topic's ARN. The alerter now
+  beats only after an evaluation in which every rule was evaluated.
+- **A restart does not notify twice.** After an ALARM or OK is delivered the alerter
+  publishes `watch.alert.announced` (1 or 0, per rule) to the rule's stream, and again
+  every minute; on start its rules wait for the replay (at most `restore_within`, 60 s)
+  and every rule announced FIRING starts FIRING, so it sends no second ALARM and does
+  send the OK once the rule clears. A rule may not be named `(watch.alert.announced)`.
+- **`streamcast-watch notify-test`** sends one `[TEST]` notice through the configured
+  notifier. `--notifier`, `--topic-arn` and `--liveness` default to
+  `STREAMCAST_WATCH_NOTIFIER`, `STREAMCAST_WATCH_TOPIC_ARN` and
+  `STREAMCAST_WATCH_LIVENESS`, and `alert` and `publish` serve `GET /healthz` on 8080.
+- **The watch's image, `docker/watch.Dockerfile`:** both commands, the `aws` extra and
+  no broker, user `10001:10001`, read-only root friendly. The container workflow builds
+  and checks it on both architectures for every pull request; nothing publishes it.
+- **The watch refuses non-finite numbers at load.** A duration that overflows to
+  infinity, one above a year, and a NaN, infinite or overflowing threshold are refused
+  naming the field, where before they built and then crashed a notice or never
+  breached; every `Settings` field is checked finite. An invalid `--notifier`,
+  `--liveness`, command or extra argument no longer echoes the value. The clock-fault
+  documentation now says what the code does: a breach on held `min below` or
+  `max above` rows still fires during a fault.
 
 ## 0.32.0 — 2026-12-05
 

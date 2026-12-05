@@ -36,9 +36,22 @@ UNKNOWN is one UNKNOWN, so the queue holds at most four notices per rule.
 While one waits longer than `overdue`, the liveness beat stops, so the
 outside alarm says the alerter cannot deliver.
 
-**At start every rule is OK and nothing has been announced.** A rule that
-holds then sends its ALARM, even if an earlier process sent the same one
-before it restarted: delivery is at least once.
+**At start every rule is OK**, unless the stream says otherwise. Without
+`announcements`, nothing has been announced, and a rule that holds sends its
+ALARM even if an earlier process sent the same one before it restarted. With
+them (`announce.StreamAnnouncer`), a stream's rules are not evaluated until
+its follower has finished the replay once, or `restore_within` (60 s) has
+passed since the window started, whichever comes first; then every rule last
+announced FIRING starts FIRING, so a restart does not send its ALARM again
+and does send its OK once it clears. Each delivered ALARM and OK is handed to
+the announcements after it is delivered, never before: notify, then record.
+If nothing could be replayed, a rule that holds sends its ALARM again:
+delivery is at least once.
+
+**The liveness beat says rules are being evaluated.** It is sent from the
+evaluation loop, after an evaluation in which every rule was evaluated, so a
+process that is alive but not evaluating (waiting to restore, or stuck) does
+not beat.
 """
 
 from __future__ import annotations
@@ -55,6 +68,7 @@ from streamcast_watch.rules import Finding, Verdict, stamp
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from streamcast_watch.announce import Announcements
     from streamcast_watch.config import Settings
     from streamcast_watch.liveness import Liveness
     from streamcast_watch.notify import Notifier
@@ -111,6 +125,7 @@ class Alerter:
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        announcements: Announcements | None = None,
     ) -> None:
         missing = {rule.stream for rule in rules} - set(windows)
         if missing:
@@ -126,6 +141,9 @@ class Alerter:
         self._clock = clock
         self._sleep = sleep
         self._status = {rule.name: _Status() for rule in self.rules}
+        self._stream = {rule.name: rule.stream for rule in self.rules}
+        self._announcements = announcements
+        self._restored: set[str] = set()
         self._pending: list[_Pending] = []
         self.last_tick: float | None = None
         self._last_beat: float | None = None
@@ -149,16 +167,51 @@ class Alerter:
             await self.tick(self._clock())
             await self._sleep(self._settings.evaluate_every)
 
+    def restored(self, stream: str) -> bool:
+        """Whether `stream`'s rules are evaluated yet (see the module)."""
+        return self._announcements is None or stream in self._restored
+
     async def tick(self, now: float) -> None:
         for window in self._windows.values():
             window.trim(now)
 
+        evaluated = True
         for rule in self.rules:
+            if not self._restore(rule.stream, now):
+                evaluated = False
+                continue
+
             self._evaluate(rule, rule.holds(self._windows[rule.stream], now), now)
 
         await self._deliver(now)
         self.last_tick = now
-        await self._beat(now)
+        if evaluated:
+            await self._beat(now)
+
+    def _restore(self, stream: str, now: float) -> bool:
+        """Whether `stream`'s rules may be evaluated, restoring their
+        announced state the first time they may."""
+        if self.restored(stream):
+            return True
+
+        assert self._announcements is not None
+        window = self._windows[stream]
+        if not window.live and now - window.started < self._settings.restore_within:
+            return False
+
+        firing = self._announcements.restore(stream)
+        for rule in self.rules:
+            if rule.stream == stream and rule.name in firing:
+                self._status[rule.name].firing = True
+
+        self._restored.add(stream)
+        log.info(
+            "%s: %s; %d rule(s) restored as FIRING",
+            stream,
+            "replay over" if window.live else "no replay within restore_within",
+            len(firing),
+        )
+        return True
 
     # -- state ---------------------------------------------------------------------
 
@@ -278,6 +331,15 @@ class Alerter:
                 return
 
             self._pending.pop(0)
+            if self._announcements is not None and entry.notice.state in (
+                "ALARM",
+                "OK",
+            ):
+                self._announcements.delivered(
+                    self._stream[entry.notice.rule],
+                    entry.notice.rule,
+                    firing=entry.notice.state == "ALARM",
+                )
 
     async def _beat(self, now: float) -> None:
         if self.overdue(now):

@@ -535,3 +535,29 @@ def test_rows_below_a_seed_count_as_lost():
         add(w, T0 + t, CLOCK, 0)
 
     assert increase.holds(w, T0 + 285).verdict is Verdict.BREACH
+
+
+def test_a_held_subset_safe_breach_fires_through_a_clock_fault():
+    """The documented reading of a clock fault: the faulty row is not
+    counted, no bucket of the rule is complete for one ring span, and a
+    bucket whose held rows already breach a subset-safe reduction still
+    breaches, since the faulty row did not cause it. `min below 1` holds a
+    0; a row observed 19 s from its stamp (S = 15) faults: `min below` is
+    BREACH, `max above 1`, whose breach would need the faulty 2, is not, and
+    `min above` cannot read OK. Falsified by requiring a complete bucket for
+    a subset-safe breach (the first assertion read UNKNOWN), and by counting
+    the faulty row (`max above` read BREACH)."""
+    safe = rule("min", "below", 1.0)
+    unsafe_up, unsafe_ok = rule("max", "above", 1.0), rule("min", "above", -1.0)
+    w = window(safe, unsafe_up, unsafe_ok)
+    add(w, T0 + 80, ONE, 0)
+    add(w, T0 + 81, ONE, 2, observed=T0 + 100)  # 19 s from its stamp: a fault
+    for r in (safe, unsafe_up, unsafe_ok):
+        evidence = w.evidence(r.name)
+        assert evidence.faulted(T0 + 100), r.name  # ty: ignore[unresolved-attribute]
+
+    assert safe.holds(w, T0 + 100).verdict is Verdict.BREACH
+    assert unsafe_up.holds(w, T0 + 100).verdict is not Verdict.BREACH
+    found = unsafe_ok.holds(w, T0 + 100)
+    assert found.verdict is Verdict.UNKNOWN
+    assert any(reason.startswith("a clock fault") for reason in found.reasons)

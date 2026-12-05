@@ -11,6 +11,14 @@ pip install streamcast-watch
 streamcast-watch alert --rules rules.yaml --broker ws://127.0.0.1:8765 --notifier log
 ```
 
+Its other half is a publisher: `streamcast-watch publish` reads, from inside a
+Kubernetes pod, whether each workload in a targets file is serving and how often its
+containers restarted, and writes that to a metrics stream as OTel metric rows, the
+alerter's input like any other service's. They are two processes from one image
+(`docker/watch.Dockerfile`): the publisher needs the Kubernetes API and no cloud, the
+alerter needs somewhere to deliver and no Kubernetes API, and a dead publisher is then
+just another producer gone quiet, which a `stale` rule sees.
+
 **The stream is the only store.** The watch keeps no database and writes nothing to
 disk. Its cache is memory only and holds no rows: each rule keeps its own reduction of
 the rows it matches (one number for `stale`; per series, a ring of `period` buckets of
@@ -106,8 +114,12 @@ once for a publisher's clock against the broker's and once for a broker clock st
 **S is checked on every row, not assumed.** A row whose observation time is more than
 S from its broker stamp, whose stamp is more than S ahead of this process's clock, or
 whose stamp steps back more than S below the greatest one delivered, is a clock fault:
-it is not counted, the rules it matches (every rule on the stream, for a step back)
-are UNKNOWN for one ring span, and it is logged once per episode. The one relation S
+it is not counted, no bucket of the rules it matches (every rule on the stream, for a
+step back) is complete for one ring span, and it is logged once per episode. Those
+rules read OK on nothing for that span, and read UNKNOWN unless a bucket's held rows
+already breach a subset-safe reduction (`min below`, `max above`): that breach still
+fires during the fault, because fewer rows can only raise a minimum or lower a
+maximum, and the faulty row, which is not counted, did not cause it. The one relation S
 bounds that cannot be checked is a broker clock step among the rows below a seed,
 which are never delivered.
 
@@ -175,9 +187,10 @@ ALARM, and UNKNOWN, EVALUABLE, UNKNOWN as one UNKNOWN.
 
 Delivery is the `Notifier` seam: `async send(notice)`, raising `NotifyFailed`.
 `LogNotifier` writes notices to the log. An outside liveness check is the `Liveness`
-seam: `async beat(now)`, called at most once a minute, and only while no notice has
-waited more than two minutes. `NoLiveness` does nothing. Implementations for a cloud
-live in a module of their own, so the rest of the code does not change between clouds.
+seam: `async beat(now)`, called at most once a minute, only after an evaluation in which
+every rule was evaluated, and only while no notice has waited more than two minutes.
+`NoLiveness` does nothing. Implementations for a cloud live in a module of their own
+(`aws`, below), so the rest of the code does not change between clouds.
 
 ## How it follows a stream
 
@@ -215,6 +228,106 @@ a close reason or a frame, any of which can quote what the peer sent.
 
 It never uses `catch_up` and needs no object-storage credentials.
 
+## The Kubernetes publisher
+
+`streamcast-watch publish --targets targets.yaml --broker ws://HOST:PORT --stream NAME`,
+inside a pod. Every minute it lists each target's pods by label and each of its
+Services' EndpointSlices, and publishes one batch to `<broker>/<stream>`:
+
+```yaml
+targets:
+  - name: sortie-broker
+    namespace: sortie-system
+    pods: {app.kubernetes.io/name: streamcast, streamcast.io/broker: sortie-broker}
+    services: [sortie-broker, sortie-broker-pods]
+```
+
+| Row (`name`) | Type | Attributes | Value |
+|---|---|---|---|
+| `watch.target.serving` | gauge | `watch.target`, `k8s.namespace.name` | 1 when a pod matched and every listed Service has a ready endpoint, else 0 |
+| `k8s.service.endpoint.count` | gauge | `watch.target`, `k8s.service.name`, `k8s.service.endpoint.condition=ready` | the Service's ready endpoints, each pod once across its slices |
+| `k8s.container.restart.count` | sum, cumulative, not monotonic | `watch.target`, `k8s.pod.name`, `k8s.pod.uid`, `k8s.container.name` | `restartCount`, from `initContainerStatuses` (native sidecars) and `containerStatuses` |
+| `watch.heartbeat` | gauge | `service` = `streamcast-watch-publisher` | the targets read, **only when every target was read** |
+
+Every row's `service` is `streamcast-watch-publisher`. A target is read whole or not
+at all: one request that fails (an RBAC 403, a namespace that is gone) withholds that
+target's rows and the heartbeat, so the `stale` rule on the heartbeat says the watch
+is blind. A batch the broker does not take is dropped, never buffered, and the drop
+is logged once while it fails the same way; a stream nobody declared (4404) is tried
+again every iteration. Each iteration is cut at 45 s, so iterations never overlap.
+
+A targets file is checked whole at start like a rules file: names, namespaces and
+Services by Kubernetes' own grammar, label keys and values likewise, at least one
+label (an empty selector lists every pod), unique names. An error names the target
+and the field, never the value.
+
+**What it may read.** It reads the API with the service account's mounted token,
+read again for every request because Kubernetes rotates it, and the mounted CA, which
+it requires: it never sends the token to a server it cannot verify. It only ever
+sends `GET`. Its Role in each target's namespace needs `get` and `list` on `pods` and
+`list` on `discovery.k8s.io` `endpointslices`, and nothing else: no Secret, no
+ClusterRole, no write verb. A failure is logged as an HTTP status or a failure's kind,
+never a response body. It holds no cloud credential.
+
+## What the alerter announced
+
+A restarted alerter has nothing on disk, so it keeps what it has told a person on the
+stream. After an ALARM or OK is **delivered**, it publishes `watch.alert.announced`
+(gauge, 1 for ALARM, 0 for OK, attribute `watch.rule`, `service`
+`streamcast-watch-alerter`) to the rule's stream, and publishes every rule's state again
+every minute. On start the bounded replay brings it back: each stream's rules wait
+until its follower has replayed once (at most `restore_within`, 60 s), then every rule
+last announced FIRING starts FIRING. So a rule that still holds sends no second
+ALARM, one that cleared sends its OK, and one that cannot be evaluated stays FIRING.
+UNKNOWN and EVALUABLE are not recorded. The record follows the delivery, so a crash
+between the two sends a notice twice, never loses one; with no replay at all, a rule
+that holds sends its ALARM again. Nothing is published before the replay, so a new
+process cannot overwrite a 1 it has not read yet.
+
+## The AWS seam
+
+`streamcast_watch.aws`, behind the `aws` extra, is the whole of the AWS surface and the
+only module that imports boto3. Credentials are boto3's default chain (Pod Identity on
+EKS); nothing reads or holds a key.
+
+- **`SnsNotifier`** (`--notifier sns --topic-arn ARN`) publishes each notice to an
+  existing topic: subject `[ALARM] <rule>` (printable ASCII, under 100 characters), the
+  body as the message. It needs `sns:Publish` on that topic. The region is the ARN's.
+- **`CloudWatchLiveness`** (`--liveness cloudwatch`) puts `Alive = 1` in namespace
+  `Watch/Alerter`, dimension `Alerter = sortie`, once a minute. It needs
+  `cloudwatch:PutMetricData`. The alerter beats only after an evaluation in which every
+  rule was evaluated, and not while a notice has waited more than two minutes, so an
+  alarm on the metric's `SampleCount` says "not evaluating, or not delivering". It
+  never depends on the broker. The region is the topic's when one is given.
+
+A refusal leaves the seam as the error's class and HTTP status, never AWS's message,
+which can quote the topic's ARN; no log line holds the ARN. Every call is bounded:
+5 s to connect, 10 s to read, three attempts.
+
+## Commands, environment and the image
+
+```
+streamcast-watch alert --rules PATH --broker URI [--notifier log|sns] [--topic-arn ARN]
+                       [--liveness none|cloudwatch] [--health-port 8080]
+streamcast-watch publish --targets PATH --broker URI --stream NAME [--health-port 8080]
+streamcast-watch notify-test [--notifier log|sns] [--topic-arn ARN]
+streamcast-watch spec --stream NAME
+```
+
+`--notifier`, `--topic-arn` and `--liveness` default to `STREAMCAST_WATCH_NOTIFIER`,
+`STREAMCAST_WATCH_TOPIC_ARN` and `STREAMCAST_WATCH_LIVENESS`, so a pod that sets them
+can run `kubectl exec … -- streamcast-watch notify-test` with no arguments and test the
+very path its alerter delivers through. `notify-test` sends one `[TEST]` notice and
+exits 0 once it is delivered, 1 if not. `alert` and `publish` serve `GET /healthz` on
+`--health-port` (0 for none): 200 while the evaluation loop ticked within 45 s, or an
+iteration finished within 150 s; neither asks the broker. Every command checks its
+arguments and files before it connects to anything, and no error repeats a refused
+value.
+
+`docker/watch.Dockerfile` builds one image with both commands and the `aws` extra, and
+without the broker: Python 3.12, user `10001:10001`, entry point `streamcast-watch`,
+nothing written at run time, so it runs with a read-only root filesystem.
+
 ## The metrics schema
 
 `streamcast_watch.otel.METRICS_SCHEMA` is OpenTelemetry's metric data point as a row,
@@ -237,3 +350,6 @@ streamcast-watch spec --stream sortie-metrics
 | Rows no rule matches, rows without `streamcast_ts`, clock-fault rows (from `threshold` evidence), rows that are not metric data points | dropped as they arrive | — |
 | A replay | — | `replay_rows` (5,000) offsets, and never more than the broker's `max_replay` |
 | Pending notices (memory) | until delivered | four per rule |
+| Announced state (memory) | — | one number per rule, replayed and kept; rows for rules not in the file are dropped |
+| The publisher (memory) | one iteration | one batch; nothing kept between iterations |
+| A Kubernetes response | 10 s | 8 MiB, refused unread past it |

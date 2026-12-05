@@ -18,10 +18,11 @@ from typing import Literal, Protocol
 
 log = logging.getLogger(__name__)
 
-State = Literal["ALARM", "OK", "UNKNOWN", "EVALUABLE"]
+State = Literal["ALARM", "OK", "UNKNOWN", "EVALUABLE", "TEST"]
 """ALARM and OK are a rule starting and ceasing to hold; UNKNOWN and EVALUABLE
 are a rule becoming unable to be evaluated for long enough to say so, and
-able again (`Alerter`)."""
+able again (`Alerter`). TEST is `streamcast-watch notify-test`'s, which proves
+the delivery path and names no rule."""
 
 
 @dataclass(frozen=True, slots=True)

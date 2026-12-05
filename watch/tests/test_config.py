@@ -291,3 +291,51 @@ def test_settings_refuse_without_repeating_the_value(field):
         Settings(**{field: value})
 
     assert "987654321" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "field"),
+    [
+        ("after: 3m", f"after: '{'9' * 400}m'", "after"),
+        ("period: 1m", f"period: '{'9' * 400}m'", "period"),
+        ("keep_firing_for: 10m", "keep_firing_for: 9000h", "keep_firing_for"),
+        ("below: 1", "below: .nan", "below"),
+        ("below: 1", "below: .inf", "below"),
+        ("below: 1", "below: -.inf", "below"),
+        ("below: 1", f"below: {'9' * 400}", "below"),
+        ("above: 0", "above: .NaN", "above"),
+    ],
+    ids=lambda value: value[:24],
+)
+def test_refuses_non_finite_and_overflowing_numbers(tmp_path, before, after, field):
+    """A duration of 400 nines reads as infinity, `.nan` makes every
+    comparison false, and a 400-digit integer cannot become a float: each is
+    refused at load, naming the field and never the value, rather than
+    crashing a notice or silently never breaching. Falsified by dropping the
+    finite checks in `rules.duration` and `rules.finite`: the durations and
+    `.nan` built, and the 400-digit `below` raised OverflowError."""
+    assert before in D3
+    with pytest.raises(RulesError) as refused:
+        load(tmp_path, D3.replace(before, after, 1))
+
+    assert f"field {field!r}" in str(refused.value)
+    assert "999" not in str(refused.value) and "nan" not in str(refused.value).lower()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 10**400])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_skew",
+        "max_lag",
+        "evaluate_every",
+        "overdue",
+        "restore_within",
+        "replay_rows",
+    ],
+)
+def test_settings_refuse_non_finite_numbers(field, value):
+    """NaN passes every `<` and `<=` check, so each field is checked finite
+    first. Falsified by removing that loop: NaN settings built."""
+    with pytest.raises(ValueError, match=f"^{field} must be a finite number$"):
+        Settings(**{field: value})

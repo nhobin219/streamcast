@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
+import ssl
+import subprocess
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -319,3 +323,122 @@ class ScriptedBroker:
         self.live = []
         self.idle.set()
         await connection.wait_closed()
+
+
+# -- a Kubernetes API, faked at the transport ----------------------------------------
+
+
+@dataclass(frozen=True)
+class Asked:
+    method: str
+    path: str
+    query: dict[str, str]
+    authorization: str | None
+
+
+def certificate(directory: Path) -> tuple[Path, Path]:
+    """A self-signed certificate for 127.0.0.1 and its key, made by the
+    `openssl` command offline: the CA a pod would have mounted."""
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+class FakeApi:
+    """An API server on loopback, over TLS: each GET is answered from
+    `routes` by path (without its query), 404 otherwise, and recorded in
+    `asked`. The `KubeApi` under test talks to it over a real socket."""
+
+    def __init__(self, cert: Path, key: Path) -> None:
+        self.routes: dict[str, tuple[int, object]] = {}
+        self.asked: list[Asked] = []
+        self._context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        self._context.load_cert_chain(cert, key)
+        self.port = 0
+
+    def answer(
+        self, path: str, body: object, status: int = 200, *, selector: str = ""
+    ) -> None:
+        """Answer GETs of `path`, or only those with this `labelSelector`."""
+        self.routes[f"{path}?{selector}" if selector else path] = (status, body)
+
+    @contextlib.asynccontextmanager
+    async def serving(self) -> AsyncIterator[FakeApi]:
+        # A client that has its answer closes without TLS's close_notify;
+        # waiting the default 30 s for one would only slow the test.
+        server = await asyncio.start_server(
+            self._peer, "127.0.0.1", 0, ssl=self._context, ssl_shutdown_timeout=0.1
+        )
+        self.port = server.sockets[0].getsockname()[1]
+        try:
+            yield self
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def _peer(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+            writer.close()
+            return
+
+        line, *fields = head.split("\r\n")
+        method, target, _ = line.split(" ")
+        headers = dict(field.split(": ", 1) for field in fields if ": " in field)
+        path, _, query = target.partition("?")
+        self.asked.append(
+            Asked(
+                method,
+                path,
+                dict(urllib.parse.parse_qsl(query)),
+                headers.get("Authorization"),
+            )
+        )
+        selector = self.asked[-1].query.get("labelSelector", "")
+        status, body = self.routes.get(
+            f"{path}?{selector}", self.routes.get(path, (404, {"kind": "Status"}))
+        )
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        writer.write(
+            f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
+            + data
+        )
+        with contextlib.suppress(ConnectionError, ssl.SSLError):
+            await writer.drain()
+
+        writer.close()
+
+
+def mounted(directory: Path, cert: Path, token: str = "TOKEN-1") -> Path:
+    """A service account as Kubernetes mounts it: `ca.crt` and `token`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "ca.crt").write_bytes(cert.read_bytes())
+    (directory / "token").write_text(token + "\n")
+    return directory

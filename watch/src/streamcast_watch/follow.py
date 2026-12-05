@@ -159,7 +159,7 @@ class Follower:
                 OSError,
                 TimeoutError,
             ) as exc:
-                self._failed(_kind(exc))
+                self._failed(failure_kind(exc))
 
             if self.connected:
                 delay = self._backoff[0]  # it worked for a while: start over
@@ -333,7 +333,7 @@ class Follower:
 _REPLAY_REFUSALS = frozenset({"ahead", "too_old", "evicted", "not_durable"})
 
 
-def _kind(exc: BaseException) -> str:
+def failure_kind(exc: BaseException) -> str:
     """A failure as its kind, for a log line and a notice.
 
     Never `str(exc)`: a `ProtocolError` quotes the frame it could not read,

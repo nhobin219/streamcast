@@ -61,9 +61,16 @@ class Invalid(ValueError):
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)(s|m|h)$")
 _UNIT = {"s": 1.0, "m": 60.0, "h": 3600.0}
 
+DURATION_MAX: Final = 366 * 86_400.0
+"""The longest duration a rules file may give, a year: past it no time a rule
+derives from one can be written as a date (`stamp`), and no stream this reads
+holds that long a stretch in its replay anyway."""
+
 
 def duration(value: object, field: str) -> float:
-    """`"30s"`, `"3m"` or `"1h"` as seconds, refused unless above zero."""
+    """`"30s"`, `"3m"` or `"1h"` as seconds, refused unless above zero and
+    at most `DURATION_MAX`. A run of digits too long for a float reads as
+    infinity, which is refused here rather than crashing a notice later."""
     found = _DURATION.match(value) if isinstance(value, str) else None
     if found is None:
         raise Invalid(field, "is not a duration such as 30s, 3m or 1h")
@@ -72,7 +79,28 @@ def duration(value: object, field: str) -> float:
     if seconds <= 0:
         raise Invalid(field, "must be above zero")
 
+    if not seconds <= DURATION_MAX:
+        raise Invalid(field, "must be at most a year (366 days)")
+
     return seconds
+
+
+def finite(value: object, field: str) -> float:
+    """A rules file's number as a float, refused unless finite: NaN makes
+    every comparison false, so a threshold on it would never breach, and an
+    integer too large for a float cannot be compared at all."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise Invalid(field, "is not a number")
+
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+
+    if not math.isfinite(number):
+        raise Invalid(field, "is not a finite number")
+
+    return number
 
 
 def stamp(seconds: float) -> str:
@@ -342,9 +370,7 @@ class Threshold(Rule):
             raise Invalid("below", "give exactly one of below: or above:")
 
         op = ops[0]
-        value = raw[op]
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise Invalid(op, "is not a number")
+        value = finite(raw[op], op)
 
         counts = {}
         for field_name in ("points", "of"):
@@ -363,7 +389,7 @@ class Threshold(Rule):
         return {
             "reduce": reduce,
             "op": op,
-            "value": float(value),
+            "value": value,
             "period": duration(raw.get("period"), "period"),
             **counts,
         }

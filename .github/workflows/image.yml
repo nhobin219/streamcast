@@ -46,6 +46,43 @@ jobs:
           path: image.tar
           retention-days: 1
 
+  watch:
+    # The watch's own image (docker/watch.Dockerfile): both commands, the aws
+    # extra, no broker. Built and checked here on every pull request, and
+    # never published by this workflow.
+    name: Watch image build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and load, without publishing
+        run: docker buildx build --load --tag streamcast-watch:ci --file docker/watch.Dockerfile .
+      - name: Both entry points, read-only and as 10001:10001
+        run: |
+          test "$(docker inspect --format '{{.Config.User}}' streamcast-watch:ci)" = '10001:10001'
+          for command in "" "alert" "publish" "notify-test" "spec"; do
+            docker run --rm --read-only --user 10001:10001 streamcast-watch:ci $command --help
+          done
+          docker run --rm --read-only --user 10001:10001 streamcast-watch:ci spec --stream sortie-metrics
+      - name: The AWS seam is installed, and the broker is not
+        run: |
+          docker run --rm --read-only --user 10001:10001 --entrypoint python streamcast-watch:ci -I -c "
+          import importlib.util as u
+          import boto3, streamcast_watch.aws
+          assert tuple(map(int, boto3.__version__.split('.')[:3])) >= (1, 34, 41), boto3.__version__
+          absent = [m for m in ('streamcast', 'litelink', 'pyarrow') if u.find_spec(m)]
+          assert not absent, absent
+          "
+
   smoke:
     name: Compose smoke
     needs: build
@@ -121,7 +158,7 @@ jobs:
   stack-success:
     name: Container stack success
     if: always()
-    needs: [build, smoke, just]
+    needs: [build, watch, smoke, just]
     runs-on: ubuntu-24.04
     steps:
       - if: >-

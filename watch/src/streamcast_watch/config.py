@@ -29,14 +29,16 @@ publishes is the deployment's to check, against its own publishers.
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import yaml
 
 from streamcast_watch import otel
+from streamcast_watch.announce import KEY as ANNOUNCED_KEY
 from streamcast_watch.rules import (
     KEEP_FIRING_FOR,
     KINDS,
@@ -108,7 +110,34 @@ class Settings:
     overdue: float = 120.0
     """A notice pending longer than this stops the liveness beat."""
 
+    restore_within: float = 60.0
+    """Seconds a stream's rules wait for its replay to restore what was
+    announced before they are evaluated anyway (`Alerter`): a broker that
+    cannot be reached delays the first evaluation by this much, and no
+    `Stale` rule can read stale sooner than its `after` from the start."""
+
+    announce_every: float = 60.0
+    """Seconds between publications of every rule's announced state
+    (`announce.StreamAnnouncer`)."""
+
+    healthy_within: float = 45.0
+    """`/healthz` answers 200 while the evaluation loop ticked within this
+    many seconds: three evaluations, independent of the broker."""
+
     def __post_init__(self) -> None:
+        # Every number is checked finite first: NaN compares false to every
+        # bound below, so it would pass them, and an infinite cadence or
+        # bound turns a loop or a comparison off rather than failing.
+        for field in fields(self):
+            try:
+                good = math.isfinite(getattr(self, field.name))
+            except OverflowError:  # an int too large for a float
+                good = False
+
+            if not good:
+                msg = f"{field.name} must be a finite number"
+                raise ValueError(msg)
+
         if self.replay_rows < 0:
             msg = "replay_rows must be >= 0"
             raise ValueError(msg)
@@ -129,6 +158,9 @@ class Settings:
             "beat_every",
             "overdue",
             "max_lag",
+            "restore_within",
+            "announce_every",
+            "healthy_within",
         ):
             if getattr(self, field) <= 0:
                 msg = f"{field} must be above zero"
@@ -211,6 +243,10 @@ class RulesFile:
 
             if rule.name in seen:
                 msg = f"{label}: field 'name': another rule has this name"
+                raise RulesError(msg)
+
+            if rule.name == ANNOUNCED_KEY:
+                msg = f"{label}: field 'name': is reserved for the announced rows"
                 raise RulesError(msg)
 
             seen.add(rule.name)
@@ -343,17 +379,25 @@ def build_rules(rules_file: RulesFile, settings: Settings) -> list[Rule]:
 
 
 def build_windows(
-    rules: Sequence[Rule], settings: Settings, started: float
+    rules: Sequence[Rule],
+    settings: Settings,
+    started: float,
+    *,
+    extra: Mapping[str, Sequence[Watched]] | None = None,
 ) -> dict[str, Window]:
     """One window per stream the rules read, holding each of its rules'
-    evidence (`Rule.evidence`) and the stream's coverage."""
+    evidence (`Rule.evidence`) and the stream's coverage, and `extra`'s
+    entries for that stream (`announce.StreamAnnouncer.watched`)."""
     by_stream: dict[str, list[Rule]] = {}
     for rule in rules:
         by_stream.setdefault(rule.stream, []).append(rule)
 
     return {
         stream: Window(
-            [Watched(r.name, r.match, r.evidence(settings)) for r in on_stream],
+            [
+                *(Watched(r.name, r.match, r.evidence(settings)) for r in on_stream),
+                *((extra or {}).get(stream, ())),
+            ],
             max_skew=settings.max_skew,
             max_lag=settings.max_lag,
             started=started,

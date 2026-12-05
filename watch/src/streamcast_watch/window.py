@@ -26,8 +26,11 @@ can touch another rule's evidence, and nothing is ever evicted to make room:
 `max_skew` (S) counted twice: once for the publisher against the broker, once
 for a broker clock step. Every delivered row carries both stamps, so the
 bound is checked on every row rather than assumed (`Window.add`); a row that
-fails it is a clock fault, which is not counted and leaves the rules it
-reaches unable to decide for one ring span.
+fails it is a clock fault, which is not counted and leaves no bucket of the
+rules it reaches complete for one ring span. A bucket those rules' held rows
+already breach with a subset-safe reduction (`min below`, `max above`)
+still breaches through a fault: fewer rows can only raise a minimum or lower
+a maximum, and the faulty row, which is not counted, did not cause it.
 
 * `high = max_at − 2S`, `max_at` being the greatest `streamcast_ts`
   delivered in this epoch. Delivery is gapless in offset order (`Follower`),
@@ -261,8 +264,10 @@ class Buckets(Evidence):
     on it. A refusal is logged once per episode (while any mark is in the
     ring). A series retires when its last bucket leaves the ring.
 
-    **A clock fault** leaves the rule unable to decide for one ring span from
-    the moment it was received (`faulted`).
+    **A clock fault** leaves no bucket of the rule complete for one ring span
+    from the moment it was received (`faulted`): it reads OK on nothing and
+    breaches on nothing but held rows a subset-safe reduction already
+    breaches (`Threshold`).
     """
 
     def __init__(
@@ -473,6 +478,10 @@ class Window:
         verdict trusts."""
         self._watched = tuple(watched)
         self._evidence = {w.rule: w.evidence for w in self._watched}
+        if len(self._evidence) != len(self._watched):
+            msg = "two entries in one window have the same name"
+            raise ValueError(msg)
+
         self._warned_unstamped = False
 
     def evidence(self, rule: str) -> Evidence:
@@ -522,8 +531,9 @@ class Window:
         * `streamcast_ts ≥ max_at − S`, no broker clock step back beyond S
           within the epoch.
 
-        A row that fails one is not reduced, and every `Buckets` it matches
-        cannot decide for one ring span; a step back reaches every rule on
+        A row that fails one is not reduced, and no bucket of a `Buckets` it
+        matches is complete for one ring span (a subset-safe breach on rows
+        already held still fires: `Threshold`); a step back reaches every rule on
         the stream, because it says the broker's clock, not one publisher's,
         broke the bound `high` rests on. A row failing a broker check moves
         no `max_at`. A row failing only the publisher check still does: its
@@ -561,8 +571,8 @@ class Window:
         if started:
             log.warning(
                 "clock fault on %s: %s, beyond max_skew %gs; the row is not "
-                "counted, and %s cannot be decided for %s; logged once per "
-                "episode",
+                "counted, and %s cannot settle a bucket for %s (a breach on "
+                "rows already held still fires); logged once per episode",
                 point.series.label(),
                 ", ".join(checks),
                 skew,
