@@ -27,7 +27,7 @@ also supports archive recovery. All three distributions (`streamcast`,
 pins the client exactly because they share private wire modules; the watch also
 pins the client exactly.
 For alerts on stream rules, install `streamcast-watch` from PyPI with
-`pip install streamcast-watch`, or run `ghcr.io/nhobin219/streamcast-watch:0.33.0`.
+`pip install streamcast-watch`, or run `ghcr.io/nhobin219/streamcast-watch:0.34.0`.
 The watch is first published in 0.33.0.
 
 See the [API](https://github.com/nhobin219/streamcast/blob/main/docs/API.md) and

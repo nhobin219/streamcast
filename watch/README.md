@@ -7,25 +7,25 @@ sends one notice when a rule starts to hold and one when it clears. A rule it ca
 evaluate is said to be UNKNOWN, never taken as clear.
 
 ```bash
-pip install streamcast-watch==0.33.0
+pip install streamcast-watch==0.34.0
 streamcast-watch alert --rules rules.yaml --broker ws://127.0.0.1:8765 --notifier log
 ```
 
 The PyPI project is **`streamcast-watch`**, first published with 0.33.0;
-install `streamcast-watch[aws]==0.33.0` for SNS and CloudWatch. The release image is
-`ghcr.io/nhobin219/streamcast-watch:0.33.0` (linux/amd64 and linux/arm64), with the
+install `streamcast-watch[aws]==0.34.0` for SNS and CloudWatch. The release image is
+`ghcr.io/nhobin219/streamcast-watch:0.34.0` (linux/amd64 and linux/arm64), with the
 AWS extra installed. It runs `tini -- streamcast-watch` as `10001:10001`:
 
 ```sh
-docker run --rm ghcr.io/nhobin219/streamcast-watch:0.33.0 --help
+docker run --rm ghcr.io/nhobin219/streamcast-watch:0.34.0 --help
 ```
 
 For deployment, pin the multi-arch manifest digest printed by the release's
 **Publish versioned multi-architecture watch image → Merge release digests** step:
 read `pushing sha256:… to ghcr.io/nhobin219/streamcast-watch:X.Y.Z` for the
 index digest, not the `copying` lines. Cross-check the top-level `Digest:` from
-`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:0.33.0`,
-and pin `ghcr.io/nhobin219/streamcast-watch:0.33.0@sha256:…`.
+`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:0.34.0`,
+and pin `ghcr.io/nhobin219/streamcast-watch:0.34.0@sha256:…`.
 See [release preparation](../docs/RELEASE.md) before the first tag.
 
 Its other half is a publisher: `streamcast-watch publish` reads, from inside a
@@ -302,7 +302,10 @@ Each optional `stats:` entry has a distinct RFC 1123 name within that list and a
 HTTP(S) URL without userinfo, query or fragment. A stats source is read whole or not
 at all: missing `retention` or `filesystems`, null retention (in-process maintenance),
 invalid values, HTTP failures and timeouts withhold that source's rows and the
-heartbeat. Other readable sources still publish. Failure kinds/statuses are logged
+heartbeat. Other readable sources still publish only if the iteration finishes before
+the 45 s cut. Sources are read one after another: each timeout costs up to 10 s
+at the default settings, so enough sources timing out together, plus workload reads,
+reach the cut and nothing publishes that pass. Failure kinds/statuses are logged
 once until recovery or a change of failure; bodies and `last_pass.error` are never
 copied. No values are carried across reads, including a kernel reboot. Each URL has
 at most one outstanding worker; completed workers are removed, so a timed-out source

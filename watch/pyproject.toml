@@ -1,6 +1,6 @@
 [project]
 name = "streamcast-watch"
-version = "0.33.0"
+version = "0.34.0"
 description = "Alert on rules over streamcast streams: a subscriber that keeps a bounded cache in memory, never a second copy."
 readme = "README.md"
 license = "Apache-2.0"
@@ -19,7 +19,7 @@ dependencies = [
     # broker's ~124 MB of storage dependencies. Exact, at this repository's
     # version, as the full distribution pins it: the three are released
     # together and tested together.
-    "streamcast-client==0.33.0",
+    "streamcast-client==0.34.0",
     # The rules file. `safe_load` only, which every 6.x has; 6.0.1 is the
     # first that builds on the Cython this floor of Python resolves.
     "pyyaml>=6.0.1",
