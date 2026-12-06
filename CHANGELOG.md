@@ -29,6 +29,10 @@ there was nothing to have changed from. Everything above it is ordinary.
   age and filesystem bytes/utilization through reusable signal classes. Each source
   is accepted whole; failures and older shapes withhold its rows and the heartbeat.
   Reads use GET without credentials, a 10 s deadline and an 8 MiB response bound.
+  Outstanding workers are bounded per source URL, so a slow source cannot blind
+  healthy sources. Signal rule helpers accept windows, attribute scopes and notice
+  text, and build stale companions with the same scope. Deployment YAML remains
+  the authority for active alerts.
   PR 2 `/stats` timings against the PR 1 head, with the same eight-stream setup:
   median **1.681 → 1.722 ms**, p95 **2.512 → 2.414 ms**. These are local request
   timings from one session on this machine, not network or deployment measurements.

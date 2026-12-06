@@ -32,14 +32,14 @@ from streamcast._broker.model import ExternalMaintain
 T0 = 1_800_000_000.0
 
 
-def data(age=14500, used=75, available=25):
+def data(age=14500, used=75, available=25, capacity=110):
     return {
         "retention": {"events": {"ok_at": None, "age_s": age, "error": "secret"}},
         "filesystems": {
             "data": {
                 "used_bytes": used,
                 "available_bytes": available,
-                "capacity_bytes": 110,
+                "capacity_bytes": capacity,
             }
         },
         "children": {"last_pass": {"error": "secret"}},
@@ -112,6 +112,14 @@ async def test_stats_source_publishes_retention_and_filesystem_rows():
         {"filesystems": {}},
         {"retention": None, "filesystems": {}},
         data(age=float("nan")),
+        {**data(), "retention": {"events": {"ok_at": None, "error": "secret"}}},
+        data(age=-1),
+        data(used=-1),
+        data(used=1.5),
+        data(available=-1),
+        data(available=1.5),
+        data(capacity=-1),
+        data(capacity=1.5),
         data(used=0, available=0),
     ],
 )
@@ -213,9 +221,16 @@ def test_stats_body_over_bound_is_refused_unread(monkeypatch, length):
 
 @pytest.mark.parametrize(
     "problem",
-    [ConnectionRefusedError("secret"), TimeoutError("secret"), b"not JSON", 403],
+    [
+        ConnectionRefusedError("secret"),
+        TimeoutError("secret"),
+        b' {"secret": "arn:aws:s3:::private-bucket"',
+        403,
+    ],
 )
-def test_reader_sanitizes_failures_and_gets_without_credentials(monkeypatch, problem):
+async def test_reader_sanitizes_failures_and_gets_without_credentials(
+    monkeypatch, problem, caplog
+):
     response = Response(json.dumps(data()).encode())
     connection = Connection(response)
     if isinstance(problem, Exception):
@@ -240,6 +255,14 @@ def test_reader_sanitizes_failures_and_gets_without_credentials(monkeypatch, pro
         (("GET", "/stats"), {"headers": {"Accept": "application/json"}})
     ]
     assert connection.closed
+    if isinstance(problem, bytes):
+        response.body = problem
+        sink = Recording()
+        await publisher(BrokerStats(StatsSettings()), sink).iterate()
+        assert sink.batches == []
+        assert "invalid stats JSON" in caplog.text
+        assert "secret" not in caplog.text
+        assert "arn:" not in caplog.text
 
 
 async def test_slow_reader_hits_total_deadline(monkeypatch):
@@ -282,11 +305,7 @@ async def test_boot_change_and_never_success_use_each_sources_age(monkeypatch):
 async def test_retention_and_disk_rules_fire_on_value_and_on_absence(
     used, breach, signal
 ):
-    producer = (
-        FilesystemUse(0.75)
-        if signal == "disk"
-        else AgeOfLastSuccess(names.RETENTION_AGE, 10800)
-    )
+    producer = brokerstats.FILESYSTEM if signal == "disk" else brokerstats.RETENTION
     rule = producer.threshold("Late", "m", names.PUBLISHER)
     stale = Stale(name="Missing", stream="m", match=rule.match, after=900)
     settings = Settings()
@@ -312,7 +331,7 @@ async def test_retention_and_disk_rules_fire_on_value_and_on_absence(
             )
         else:
             observed = producer.rows(
-                10800 + used - 75,
+                producer.above + used - 75,
                 at=at,
                 service=names.PUBLISHER,
                 attributes={names.TARGET: "broker"},
@@ -417,10 +436,10 @@ async def test_timeout_keeps_only_one_worker_and_recovers(monkeypatch):
 
     assert len(calls) == 1
     release.set()
-    assert reader._pending is not None
-    await reader._pending
+    await reader._pending["http://broker/stats"]
     assert await reader.read("http://broker/stats") == data()
     assert len(calls) == 2
+    assert reader._pending == {}
 
 
 def test_deadline_shuts_down_a_socket_blocked_in_headers(monkeypatch):
@@ -484,3 +503,146 @@ def test_signals_reuse_for_another_service():
     assert rows[2]["value_double"] == 0.6
     assert rows[2]["service"] == "backup"
     assert disk.threshold("Full", "other", "backup").value == 0.9
+
+
+async def test_slow_source_does_not_blind_healthy_source(monkeypatch):
+    # Hold the timed-out worker at its completion boundary, so this reproduces
+    # the shared-slot defect without depending on the socket timer's scheduling.
+    release = asyncio.Event()
+    original = brokerstats.asyncio.to_thread
+    slow_url = None
+
+    async def held(function, url):
+        try:
+            return await original(function, url)
+        finally:
+            if url == slow_url:
+                await release.wait()
+
+    monkeypatch.setattr(brokerstats.asyncio, "to_thread", held)
+
+    async def silent(reader, writer):
+        try:
+            await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def healthy(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        body = json.dumps(data(used=90, available=10)).encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n"
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(silent, "127.0.0.1", 0) as slow:
+        async with await asyncio.start_server(healthy, "127.0.0.1", 0) as good:
+            slow_url = f"http://127.0.0.1:{slow.sockets[0].getsockname()[1]}/stats"
+            good_url = f"http://127.0.0.1:{good.sockets[0].getsockname()[1]}/stats"
+            reader = BrokerStats(StatsSettings(timeout=0.1))
+            sink = Recording()
+            p = WorkloadPublisher(
+                TargetsFile(
+                    (), (StatsTarget("slow", slow_url), StatsTarget("good", good_url))
+                ),
+                NoKube(),
+                sink,
+                PublisherSettings(),
+                stats=reader,
+            )
+            try:
+                for _ in range(3):
+                    await p.iterate()
+                    batch = sink.batches[-1]
+                    assert len(batch) == 4
+                    assert batch[3]["value_double"] == 0.9
+                    assert all(
+                        r["attributes"][names.TARGET] == {"string_value": "good"}
+                        for r in batch
+                    )
+
+                assert len(sink.batches) == 3
+            finally:
+                release.set()
+                pending = reader._pending
+                tasks = (
+                    list(pending.values()) if isinstance(pending, dict) else [pending]
+                )
+                await asyncio.gather(
+                    *(t for t in tasks if t is not None), return_exceptions=True
+                )
+
+
+@pytest.mark.parametrize("signal", ["age", "disk"])
+async def test_toy_service_rules_and_notices(signal):
+    producer = (
+        BackupAge("backup.success.age", 120) if signal == "age" else VolumeUse(0.9)
+    )
+    scope = {"backup.volume": "archive"}
+    rule = producer.threshold(
+        "BackupLate",
+        "other",
+        "backup",
+        period=10,
+        points=1,
+        of=1,
+        attributes=scope,
+        says="Backup archive volume needs attention",
+    )
+    stale = producer.stale(
+        rule,
+        "BackupMissing",
+        after=600,
+        says="Backup archive volume signal is missing",
+    )
+    assert rule.match == Match(
+        name=producer.metric, service="backup", attributes=tuple(scope.items())
+    )
+    assert (rule.period, rule.points, rule.of) == (10, 1, 1)
+    assert stale.match == rule.match and stale.after == 600
+    settings = Settings()
+    window = Window(
+        [Watched(r.name, r.match, r.evidence(settings)) for r in (rule, stale)],
+        max_skew=settings.max_skew,
+        max_lag=settings.max_lag,
+        started=T0,
+    )
+    window.new_epoch(seeded=False)
+    notices = Notices()
+    alerter = Alerter(
+        [rule, stale], {"other": window}, {"other": View()}, notices, Beats(), settings
+    )
+    observed = (
+        producer.rows(180, at=T0, service="backup", attributes=scope)
+        if isinstance(producer, AgeOfLastSuccess)
+        else producer.rows(95, 5, 110, at=T0, service="backup", attributes=scope)
+    )
+    for row in observed:
+        window.offer(int(T0 * 1e6), row, T0)
+
+    await alerter.tick(T0)
+    assert notices.sent[0].subject == "[ALARM] BackupLate"
+    assert "Backup archive volume needs attention" in notices.sent[0].body
+    assert producer.metric in notices.sent[0].body
+    await alerter.tick(T0 + 601)
+    assert notices.sent[-1].subject == "[ALARM] BackupMissing"
+    assert "Backup archive volume signal is missing" in notices.sent[-1].body
+
+    # A single recovery sample must not clear an outage that resumes at once.
+    for row in observed:
+        window.offer(
+            int((T0 + 602) * 1e6),
+            {**row, "time_unix_nano": int((T0 + 602) * 1e9)},
+            T0 + 602,
+        )
+
+    await alerter.tick(T0 + 602)
+    await alerter.tick(T0 + 903)
+    await alerter.tick(T0 + 1203)
+    assert [n.state for n in notices.sent if n.rule == stale.name] == ["ALARM"]

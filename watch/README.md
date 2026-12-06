@@ -201,9 +201,10 @@ counts, and series by their identifying attributes only, through the same notifi
 (which intervals breached, which series rose, the newest row's time), and the
 alerter's own view of the stream: connected or not and since when, and the last row's
 time and offset. It carries metric names and numbers only, never a row's body. A series is named by its
-metric and the attributes that say which target, Service, pod or container it belongs
-to (`names.IDENTITY`); any other attribute belongs to the service that published the
-metric and is never repeated. A rules file that cannot be built is refused naming the
+metric and the attributes that say which target, stream (`streamcast.stream`),
+storage profile (`streamcast.storage.profile`), Service, pod or container it belongs
+to (`names.IDENTITY`); any other attribute belongs to the service that published
+the metric and is never repeated. A rules file that cannot be built is refused naming the
 rule and the field and the grammar it was checked against, never the value it held.
 
 A notice that cannot be delivered stays pending, in order, and is retried with backoff.
@@ -303,13 +304,28 @@ at all: missing `retention` or `filesystems`, null retention (in-process mainten
 invalid values, HTTP failures and timeouts withhold that source's rows and the
 heartbeat. Other readable sources still publish. Failure kinds/statuses are logged
 once until recovery or a change of failure; bodies and `last_pass.error` are never
-copied. No values are carried across reads, including a kernel reboot.
+copied. No values are carried across reads, including a kernel reboot. Each URL has
+at most one outstanding worker; completed workers are removed, so a timed-out source
+cannot occupy another source's slot.
 
 `signals.AgeOfLastSuccess` and `signals.FilesystemUse` accept values, service and
 attributes without a broker or storage dependency, and can be reused or subclassed.
-Their `threshold` method builds the existing max/above rule (2 of 3 five-minute
-buckets); retention's 10800 seconds and the broker filesystem's 0.75 are configured
-instances. Deployment rule files also pair each with a 15-minute `stale` rule.
+Their `threshold` method builds the existing max/above rule, with configurable
+`period`, `points`, `of`, attribute equalities and `says` text; defaults are 2 of 3
+five-minute buckets. Their overridable `stale(threshold, name, after=900, says="")`
+method builds a companion using the same stream and match, with a clear delay
+at least as long as its absence window. For example, another
+service can scope a rule with `attributes={"backup.volume": "archive"}` and name
+that volume in `says="Backup archive volume needs attention"`. Custom attributes
+are matched but never copied into series labels; configured `says` text supplies
+the service's own volume/job identity in both threshold and stale notices.
+
+`brokerstats.RETENTION` and `brokerstats.FILESYSTEM` hold the broker's example
+thresholds (10800 seconds and 0.75) once. These helpers do not install active rules.
+The deployment's watch rules YAML is the authority: its `above`, `period`, `points`,
+`of`, `match.attributes`, `says` and companion `stale.after` override these choices.
+PR 3 in hhr-infra supplies the rules that fire in production; keep helper instances
+and deployment rules in step when changing policy.
 The `system.filesystem.*` names use OTel development semantic conventions.
 
 **What it may read.** It reads the API with the service account's mounted token,
@@ -415,8 +431,9 @@ Each stats response is capped at 8 MiB and 10 seconds; an advertised oversized b
 is refused before reading it, and an unadvertised body is read at most one byte past
 the bound. Sources are read sequentially under the existing 45-second iteration cut.
 A timed-out socket is shut down. Because DNS resolution cannot be interrupted,
-each reader permits at most one outstanding worker; subsequent iterations report
-an unfinished request as a read failure until it finishes, then read afresh.
+each reader permits at most one outstanding worker per URL; subsequent reads of
+that URL report an unfinished request as a read failure until it finishes, then
+read afresh.
 The publisher keeps only the current iteration's rows and one failure kind per
 configured source; no stats history is retained. One stats source adds one row per
 retention stream and three per filesystem profile per minute.

@@ -55,19 +55,26 @@ def valid_url(value: object) -> bool:
 class BrokerStats:
     def __init__(self, settings: StatsSettings) -> None:
         self.settings = settings
-        self._pending: asyncio.Task[dict[str, Any]] | None = None
+        self._pending: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
     async def read(self, url: str) -> dict[str, Any]:
         # DNS resolution cannot be interrupted by a socket timeout. Keep at most
-        # one worker, including after cancellation; later iterations fail loudly
+        # one worker per URL, including after cancellation; later reads fail loudly
         # instead of filling the executor with queued requests.
-        if self._pending is not None and not self._pending.done():
+        if url in self._pending and not self._pending[url].done():
             raise StatsError("previous stats request still running")
 
-        self._pending = asyncio.create_task(asyncio.to_thread(self._get, url))
-        self._pending.add_done_callback(_consume_failure)
+        pending = asyncio.create_task(asyncio.to_thread(self._get, url))
+        self._pending[url] = pending
+
+        def finished(task: asyncio.Task) -> None:
+            _consume_failure(task)
+            if self._pending.get(url) is task:
+                del self._pending[url]
+
+        pending.add_done_callback(finished)
         async with asyncio.timeout(self.settings.timeout):
-            return await asyncio.shield(self._pending)
+            return await asyncio.shield(pending)
 
     def _get(self, url: str) -> dict[str, Any]:
         if not valid_url(url):
