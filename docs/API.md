@@ -729,6 +729,11 @@ a mounted app's object does — so it would be answering for something it cannot
 
 ### Statistics
 
+`children.roles.*.last_pass` entries contain `ok_at`, `error`, `boot_s` and
+`kernel_boot_id`. `boot_s` is the completion time in the kernel boot clock and
+`kernel_boot_id` identifies that boot; both are null where unknown. A persisted
+boot timestamp is comparable only within the same known boot.
+
 `/stats` also reports `retention` and `filesystems`:
 
 - `retention` maps each readable stream in the external `clean-published` plan
