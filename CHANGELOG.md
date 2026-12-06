@@ -9,6 +9,24 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ## 0.34.0 — 2026-12-05
 
+The new `/stats` retention and filesystem fields and `last_pass.boot_s` /
+`kernel_boot_id` are additive API. Nothing is required of existing users for
+these additions.
+
+Check storage profile settings before upgrading: `upload_concurrency` must be an
+integer from 1–32 and `upload_part_size` an integer from 5 MiB–5 GiB, inclusive.
+Invalid values in `Storage.config` or service TOML now refuse startup, even when
+opening an existing log previously ignored them. Existing logs keep their
+persisted upload policy (4 workers / 16 MiB parts if created with defaults); a
+differing profile only warns once at open. To change that policy, stop the broker
+and maintenance roles, open the current log with litelink 0.15.2, call
+`log.set_config(dataclasses.replace(log.config, ...))`, close it and restart;
+follow the [API procedure](docs/API.md#host-policy-and-authorization) and keep the
+profile in sync.
+
+The published bucket must have an `AbortIncompleteMultipartUpload` lifecycle
+rule to abort incomplete multipart uploads; see [deployment guidance](docs/DEPLOY.md#container-stack).
+
 ### Added
 
 - `/stats` reports completed retention age for readable streams under external
@@ -54,8 +72,7 @@ there was nothing to have changed from. Everything above it is ordinary.
   TOML loading validate upload bounds before startup; existing logs keep their
   persisted policy and warn once at open on a mismatch. Deployment guidance
   documents the upstream measurement of about 618 MiB reserved address space
-  at defaults,
-  distinct from RSS and relevant to address-space caps.
+  at defaults, distinct from RSS and relevant to address-space caps.
 
 ## 0.33.0 — 2026-12-05
 

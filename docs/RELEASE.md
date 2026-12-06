@@ -23,7 +23,7 @@ and the broker image tag in `charts/streamcast/README.md` together. The release
 guard checks these documented versions against the tag so published descriptions
 point to the matching images.
 
-Before the 0.33.0 tag, a person must:
+Before tagging a release, a person must:
 
 - Register a pending PyPI trusted publisher for the new **streamcast-watch** project:
   owner **nhobin219**, repository **streamcast**, workflow filename **release.yml**,
@@ -41,7 +41,7 @@ Before the 0.33.0 tag, a person must:
   The watch image is published publicly at `ghcr.io/nhobin219/streamcast-watch`;
   the controller verified this on 2026-12-05 by anonymously pulling version 0.33.0.
 - Obtain review of the hhr-infra watch deployment caller and the maintainer's approval
-  of the 0.33.0 release commit/tag, as AGENTS.md requires for a new public feature.
+  of the release commit/tag, as AGENTS.md requires for a new public feature.
   Merge the release PR and confirm its main tree passed CI before tagging.
 
 After approved PyPI publication, native amd64 and arm64 runners publish each image
