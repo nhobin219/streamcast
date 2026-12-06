@@ -42,12 +42,33 @@ size limits for your workload before using them elsewhere.
 
 litelink 0.15.2 uploads by filename with bounded memory rather than reading
 the complete file. `Storage.config` exposes its `upload_concurrency` (4) and
-`upload_part_size` (16 MiB) defaults. The
+`upload_part_size` (16 MiB) defaults. Both settings are validated when `Storage`
+is built or service TOML is loaded: integer 1–32 workers and integer 5 MiB–5 GiB
+parts; invalid values refuse startup with the setting name and bounds.
+Profile values apply only at creation, restore or migration. An existing log
+keeps its persisted settings, including 4 workers and 16 MiB parts if created
+with defaults; a mismatch warns once at open naming the stream and both settings.
+To change an existing log, stop the broker and maintenance roles and use
+litelink 0.15.2's `WriteHandle.set_config(dataclasses.replace(log.config, ...))`
+on its current log, then close and restart; see the [API procedure](API.md#host-policy-and-authorization).
+There is no Streamcast HTTP route for that update. Keep the profile in sync.
+Managed streams retain their storage configuration from registration, including
+for managed transitions; editing a profile does not replace that recorded intent.
+
+The published bucket **must have a lifecycle rule aborting incomplete multipart
+uploads**, using `AbortIncompleteMultipartUpload`, for example after 1 day.
+An upload cut off mid-way leaves uploaded parts that are billed until aborted.
+
+The
 [litelink upload review](https://github.com/nhobin219/litelink/pull/241#issuecomment-7446933762)
 measured about **618 MiB of reserved address space** during a 538,954,194-byte
-upload at defaults (VmPeak minus starting VmSize). This is address space, not
-RSS. An address-space cap such as `RLIMIT_AS` needs this additional headroom
-beyond the role’s baseline even when resident memory fits the container limit.
+upload at defaults (VmPeak minus starting VmSize), measured with boto3 1.43.56
+and s3transfer 0.19.3. The same source reports RSS growth of **9.6 MiB at the
+4-worker defaults** and **64.6 MiB at 32 workers**. Streamcast locks boto3
+1.43.75 with s3transfer 0.19.3; these figures are upstream measurements, not
+re-measured with this lock. Reserved address space is distinct from RSS. An
+address-space cap such as `RLIMIT_AS` needs this additional headroom beyond the
+role’s baseline even when resident memory fits the container limit.
 
 Initialization creates the object-store namespace, generates a private token
 file, and explicitly initializes an absent registry. Re-running init preserves

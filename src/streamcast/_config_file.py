@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from streamcast._broker.model import BrokerConfig, ExternalMaintain, HistoryGuard
 from streamcast._maintain import Maintain
@@ -193,6 +193,14 @@ def load(path: Path) -> ServiceConfig:
             raise ValueError("configure static streams or a registry")
 
         return ServiceConfig(broker, tuple(streams), server.host, server.port)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            if error["type"] == "upload_policy":
+                raise ConfigurationError(error["msg"]) from None
+
+        raise ConfigurationError(
+            "invalid service configuration; check fields and host authorization"
+        ) from None
     except (ValueError, TypeError, KeyError, AttributeError, ImportError):
         # Pydantic, constructors and host plugins may include input values in
         # their errors; the CLI must never turn rejected input into a log leak.

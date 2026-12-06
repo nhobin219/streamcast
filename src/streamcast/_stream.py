@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 import time
 from datetime import timedelta
 from functools import partial
@@ -103,7 +104,7 @@ from streamcast._limits import (
     SUBSCRIBER_YIELD_EVERY,
 )
 from streamcast._published import BATCH, ReadCache
-from streamcast._spec import NAME, Initialization, Stream, StreamSpec
+from streamcast._spec import NAME, UPLOAD_SETTINGS, Initialization, Stream, StreamSpec
 from streamcast._stats import Stats
 from streamcast._subscriber import Subscriber
 from streamcast._writer import Job, Writer
@@ -460,9 +461,26 @@ class StreamHandle:
         A failed store lookup propagates. Credentials come from ``storage``
         and are retained for metadata uploads and child processes.
 
+        Upload settings are validated by Storage; an existing log retains its
+        persisted policy and warns once if the requested upload settings differ.
+
         The definition is available as ``handle.definition``. Direct construction
         takes an already-open log, or builds a live-only handle, without a definition.
         """
+        return cls._open(
+            stream, initialization=initialization, upload_config=stream.storage.config
+        )
+
+    @classmethod
+    def _open(
+        cls,
+        stream: Stream,
+        *,
+        initialization: Initialization,
+        upload_config: litelink.LogConfig | None,
+    ) -> StreamHandle:
+        # Managed storage retains its recorded intent; the warning compares
+        # today's profile without replacing that intent for create/restore.
         if initialization not in get_args(Initialization):
             raise ValueError("invalid initialization")
 
@@ -530,6 +548,8 @@ class StreamHandle:
                 return opened
 
             retirement = None
+
+        _warn_upload_config(name, log.config, upload_config)
 
         try:
             opened = cls(
@@ -3255,3 +3275,15 @@ def _stream_duckdb(
     return dataclasses.replace(
         policy, spill=dataclasses.replace(policy.spill, directory=leaf)
     )
+
+
+def _warn_upload_config(
+    name: str, persisted: litelink.LogConfig, requested: litelink.LogConfig | None
+) -> None:
+    policy = requested if requested is not None else litelink.LogConfig()
+    if any(getattr(persisted, key) != getattr(policy, key) for key in UPLOAD_SETTINGS):
+        logging.getLogger(__name__).warning(
+            "stream %s keeps persisted upload_concurrency and upload_part_size; "
+            "storage profile upload settings do not change an existing log",
+            name,
+        )

@@ -1465,3 +1465,52 @@ async def test_capabilities_filter_child_members_by_control_read(config, monkeyp
             set(f) == {"kind", "role", "streams", "error"} for f in children["failing"]
         )
         assert "private exception" not in response.text
+
+
+@pytest.mark.parametrize(
+    "recorded_concurrency,updated_policy", [(4, False), (8, False), (4, True)]
+)
+async def test_changed_profile_warns_once_on_managed_open(
+    config, caplog, recorded_concurrency, updated_policy
+):
+    profile = config.storage_profiles["local"]
+    config = replace(
+        config,
+        storage_profiles={
+            "local": Storage(
+                root=profile.root,
+                config=litelink.LogConfig(upload_concurrency=recorded_concurrency),
+            )
+        },
+    )
+    async with managed(config) as (owner, client, _):
+        stream = await serving(owner, client)
+        root, name = stream.log.root, stream.log.name
+
+    current = litelink.LogConfig(upload_concurrency=2, upload_part_size=5 << 20)
+    if updated_policy:
+        with litelink.open(root, name) as log:
+            log.set_config(current)
+
+    config = replace(
+        config,
+        storage_profiles={
+            "local": Storage(
+                root=profile.root,
+                config=current,
+            )
+        },
+    )
+    caplog.clear()
+    async with managed(config) as (owner, _, _):
+        assert owner.generations["events"].stream.log.config.upload_concurrency == (
+            2 if updated_policy else recorded_concurrency
+        )
+
+    warnings = [
+        record for record in caplog.records if "upload_concurrency" in record.message
+    ]
+    assert len(warnings) == (0 if updated_policy else 1)
+    for warning in warnings:
+        assert "events" in warning.message
+        assert "upload_part_size" in warning.message

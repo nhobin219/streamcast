@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Any, Literal, LiteralString, Self, cast
@@ -32,6 +33,8 @@ from streamcast import _schema
 from streamcast._limits import MAX_BACKLOG, MAX_INBOUND, MAX_PUBLISHERS, MAX_REPLAY
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+UPLOAD_SETTINGS = ("upload_concurrency", "upload_part_size")
+
 Initialization = Literal["open_existing", "create_if_absent", "restore_published"]
 
 
@@ -197,6 +200,31 @@ class Storage(BaseModel):
     def _replication(cls, value: bool, info: ValidationInfo) -> bool:
         if value and not info.data.get("published"):
             raise ValueError("replicate requires published")
+
+        return value
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def _upload_policy(cls, value: Any) -> Any:
+        # Validate before Pydantic can coerce bools or floats to integers, and
+        # before an existing log can ignore a newly supplied policy.
+        policy = value
+        if isinstance(value, dict):
+            policy = replace(
+                LogConfig(),
+                **{key: value[key] for key in UPLOAD_SETTINGS if key in value},
+            )
+
+        if isinstance(policy, LogConfig):
+            try:
+                policy.validate_upload()
+            except ValueError as exc:
+                # Keep litelink's bounds, without echoing rejected input.
+                raise PydanticCustomError(
+                    "upload_policy",
+                    "{message}",
+                    {"message": str(exc).partition(":")[0]},
+                ) from None
 
         return value
 

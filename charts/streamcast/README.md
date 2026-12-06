@@ -108,8 +108,27 @@ configurable. Read-only root filesystems leave only mounted paths writable.
 
 The publish role defaults to a 768 MiB container memory limit. The
 [deployment memory guidance](../../docs/DEPLOY.md) records litelink’s upload
-defaults and its measured 618 MiB of reserved address space, distinct from RSS;
-account for that headroom when imposing an address-space cap.
+defaults and its measured 618 MiB of reserved address space with boto3 1.43.56
+and s3transfer 0.19.3, distinct from RSS. The same upstream source reports RSS
+growth of 9.6 MiB at defaults and 64.6 MiB at 32 workers. Streamcast locks boto3
+1.43.75 and s3transfer 0.19.3; these figures are not re-measured with this lock.
+Account for reserved address-space headroom when imposing an address-space cap.
+
+`storage_profiles.NAME.config.upload_concurrency` defaults to 4 (integer 1–32);
+`upload_part_size` defaults to 16 MiB (integer 5 MiB–5 GiB). Invalid settings
+refuse service TOML loading at startup with the setting name and bounds. Profile
+settings apply only at creation, restore or migration. Existing logs keep their
+persisted settings (4 / 16 MiB if created with defaults); a mismatch warns once
+at open naming the stream and both settings. Stop the broker and maintenance
+roles and use litelink 0.15.2's `WriteHandle.set_config` on the current log to
+change them, then close and restart; follow the [API procedure](../../docs/API.md#host-policy-and-authorization)
+and keep the profile in sync. No Streamcast HTTP route changes this policy.
+Managed streams retain their storage configuration from registration, including
+for managed transitions; profile edits do not replace that recorded intent.
+
+The published bucket must have an `AbortIncompleteMultipartUpload` lifecycle
+rule, for example after 1 day. An upload cut off mid-way leaves parts that are
+billed until aborted.
 
 Use `placement.nodeSelector`, `tolerations`, `affinity` and
 `topologySpreadConstraints` for placement. To prefer Spot with on-demand fallback,
