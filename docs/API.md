@@ -877,6 +877,27 @@ profile's current keys; removing the profile makes the stream observe
 Rotating keys takes effect on restart. GET returns configured `LogConfig`; it can
 differ from the configuration persisted by an existing litelink log.
 
+`Storage.config` passes `LogConfig` through to litelink, including
+`upload_concurrency` (default 4, integer 1–32) and `upload_part_size`
+(default 16 MiB, integer 5 MiB–5 GiB). Building `Storage`, including loading
+service TOML, refuses invalid upload settings with the setting name and bounds.
+The profile settings apply only at log creation, restore or migration; opening
+an existing log keeps its persisted settings (4 and 16 MiB for a log created
+with defaults). A mismatch logs one warning at open naming the stream and both
+settings, including when a managed stream retains its recorded storage intent.
+Managed streams retain the storage configuration recorded at registration;
+later profile edits do not replace it, including during managed transitions.
+
+To change an existing log, stop the broker and its maintenance roles, open the
+current log with litelink 0.15.2's `litelink.open(root, current_log_name)`, and
+call `log.set_config(dataclasses.replace(log.config, upload_concurrency=2,
+upload_part_size=5 << 20))`, then close it and restart. `WriteHandle.set_config`
+validates and persists both upload fields for future work. Use the current log's
+root/name from stream metadata after migration. Keep the storage profile in sync
+to avoid a mismatch warning. There is no Streamcast HTTP control route for this
+policy change. `StreamHandle.migrate(config=...)` also carries these fields, but
+creates a successor log rather than updating the existing log's policy.
+
 HTTP callers never supply paths, URLs, WAL settings or credentials. Principals
 with `control.read` can see storage paths and published prefixes, including in
 profile discovery. No response includes `s3_options` or credential values.

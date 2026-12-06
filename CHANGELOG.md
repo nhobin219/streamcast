@@ -48,6 +48,18 @@ This is additive API for the planned 0.34.0 minor.
 The approved #289 decisions set deployment rules to 3 h and 75%; thresholds
 are not broker configuration.
 
+### Fixed
+
+- Require litelink 0.15.2 for filename-backed uploads with bounded memory
+  (litelink#241, AGE-61). A 538,954,194-byte file exhausted the publish role
+  with 0.15.1’s whole-file read. Upload settings remain available through
+  `Storage.config`, with defaults of 4 workers and 16 MiB parts. Storage and
+  TOML loading validate upload bounds before startup; existing logs keep their
+  persisted policy and warn once at open on a mismatch. Deployment guidance
+  documents the upstream measurement of about 618 MiB reserved address space
+  at defaults,
+  distinct from RSS and relevant to address-space caps.
+
 ## 0.33.0 — 2026-12-05
 
 Nothing is required of existing broker or client users: their code is identical to

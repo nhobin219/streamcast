@@ -65,12 +65,14 @@ dependencies = [
     # and evicted FileIO clients released without cyclic GC (litelink#227);
     # 0.15.0 for DuckDBPolicy, bound defaults and query_once scoped roots;
     # 0.15.1 for null nested values preserved through reads and compaction
-    # (litelink#237), which durable replay must return unchanged.
+    # (litelink#237), which durable replay must return unchanged; 0.15.2 for
+    # filename-backed uploads with bounded memory (litelink#241), so a
+    # 538,954,194-byte publish does not read the whole file into memory.
     #
     # Capped below the next minor: under 0.x a minor is litelink's breaking
     # release, and a published streamcast must not resolve one it was never
     # tested against. Each release moves the cap deliberately.
-    "litelink>=0.15.1,<0.16",
+    "litelink>=0.15.2,<0.16",
     # The broker is one FastAPI application (`create_app`), for static
     # streams and managed ones alike, so FastAPI is not optional: there is no
     # broker without it. 0.141.1 is the release the application was built and

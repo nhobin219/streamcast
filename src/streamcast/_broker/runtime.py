@@ -1018,11 +1018,14 @@ class BrokerRuntime:
             update={"s3_options": self.s3_options(record)}
         )
         definition = Stream.model_validate(record["stream"])
-        opened = StreamHandle.open(
+        opened = StreamHandle._open(
             Stream(spec=definition.spec, storage=resolved),
             initialization=record["initialization"]
             if record["stream_id"] is None
             else "open_existing",
+            upload_config=self.config.storage_profiles[
+                record["storage_profile"]
+            ].config,
         )
         log = opened.log
         assert log is not None
