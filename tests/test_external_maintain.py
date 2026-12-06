@@ -741,12 +741,24 @@ async def test_stats_serves_retention_and_filesystem_values(
     monkeypatch.setattr(_passes, "boot_id", lambda: "boot")
     monkeypatch.setattr(_passes, "boot_seconds", lambda: 1000)
     monkeypatch.setattr("streamcast._broker.api.boot_seconds", lambda: 15400)
-    monkeypatch.setattr(
-        "streamcast._broker.api.os.statvfs",
-        lambda path: os.statvfs_result((4096, 1024, 100, 40, 30, 0, 0, 0, 0, 255)),
-    )
+
+    roots = {definition.storage.root, tmp_path / "archive"}
+    measured = []
+
+    def statvfs(path):
+        assert path in roots
+        measured.append(path)
+        return os.statvfs_result((4096, 1024, 100, 40, 30, 0, 0, 0, 0, 255))
+
+    monkeypatch.setattr("streamcast._broker.api.os.statvfs", statvfs)
     app = create_app(
-        config(tmp_path, storage_profiles={"data": definition.storage}),
+        config(
+            tmp_path,
+            storage_profiles={
+                "data": definition.storage,
+                "archive": Storage(root=tmp_path / "archive"),
+            },
+        ),
         streams=Opening(definition),
     )
     async with app.router.lifespan_context(app):
@@ -776,10 +788,16 @@ async def test_stats_serves_retention_and_filesystem_values(
             "age_s": 14400 if identity == "boot" else 14500,
             "error": None,
         }
+        assert set(measured) == roots
         assert response.json()["filesystems"] == {
+            "archive": {
+                "used_bytes": 61440,
+                "available_bytes": 30720,
+                "capacity_bytes": 102400,
+            },
             "data": {
                 "used_bytes": 61440,
                 "available_bytes": 30720,
                 "capacity_bytes": 102400,
-            }
+            },
         }

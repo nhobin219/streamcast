@@ -25,7 +25,26 @@ there was nothing to have changed from. Everything above it is ordinary.
   median **0.579 → 1.595 ms**, p95 **0.620 → 2.340 ms**. These are local request
   timings, not network or deployment measurements.
 
-This is additive API for the planned 0.34.0 minor. The watch integration is pending; release requires its reviewed caller.
+- The watch publisher optionally reads broker `/stats` sources and publishes retention
+  age and filesystem bytes/utilization through reusable signal classes. Each source
+  is accepted whole; failures and older shapes withhold its rows and the heartbeat.
+  Reads use GET without credentials, a 10 s deadline and an 8 MiB response bound.
+  Outstanding workers are bounded per source URL, so a slow source cannot blind
+  healthy sources. Signal rule helpers accept windows, attribute scopes and notice
+  text, and build stale companions with the same scope. Deployment YAML remains
+  the authority for active alerts.
+  PR 2 `/stats` timings against the PR 1 head, with the same eight-stream setup:
+  median **1.681 → 1.722 ms**, p95 **2.512 → 2.414 ms**. These are local request
+  timings from one session on this machine, not network or deployment measurements.
+- `/stats` `children.roles.*.last_pass` entries include `boot_s` and `kernel_boot_id`,
+  null where unknown. Boot timestamps are comparable only within the same known boot.
+
+### Fixed
+
+- Periodic completion records preserve a subclass's type and fields through successes
+  and failures; age rendering names its boot-clock inputs explicitly.
+
+This is additive API for the planned 0.34.0 minor.
 The approved #289 decisions set deployment rules to 3 h and 75%; thresholds
 are not broker configuration.
 

@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Final, NoReturn
 from streamcast_watch import aws, health, names, otel
 from streamcast_watch.alerter import Alerter
 from streamcast_watch.announce import StreamAnnouncer
+from streamcast_watch.brokerstats import BrokerStats, StatsSettings
 from streamcast_watch.config import (
     RulesError,
     RulesFile,
@@ -408,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 kube,
                 StreamSink(f"{broker}/{args.stream}"),
                 PublisherSettings(),
+                stats=BrokerStats(StatsSettings()),
             )
             return _run(publish(publisher, args.health_port))
 

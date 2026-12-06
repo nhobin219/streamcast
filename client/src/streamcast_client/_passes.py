@@ -8,6 +8,7 @@ clock and identity; the supplied wall timestamp is informational only.
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 import msgspec
 
@@ -43,21 +44,26 @@ class Pass(msgspec.Struct):
     boot_s: float | None = None
     kernel_boot_id: str | None = None
 
-    def record(self, outcome: Completed | Failed, *, now: float) -> "Pass":
+    def record(self, outcome: Completed | Failed, *, now: float) -> Self:
         if isinstance(outcome, Failed):
-            return Pass(self.ok_at, outcome.kind, self.boot_s, self.kernel_boot_id)
+            return msgspec.structs.replace(self, error=outcome.kind)
 
-        return Pass(now, None, boot_seconds(), boot_id())
+        return msgspec.structs.replace(
+            self, ok_at=now, error=None, boot_s=boot_seconds(), kernel_boot_id=boot_id()
+        )
 
-    def entry(self, *, now: float, started_at: float) -> dict:
-        """Render using boot-relative `now` and process/job `started_at`."""
+    def entry(self, *, now_boot_s: float, started_boot_s: float) -> dict:
+        """Render using boot-relative `now_boot_s` and process/job `started_boot_s`."""
         same_boot = self.kernel_boot_id is not None and self.kernel_boot_id == boot_id()
         success = self.boot_s if same_boot else None
         return {
             "ok_at": self.ok_at,
             "age_s": max(
                 0.0,
-                now - max(started_at, success if success is not None else started_at),
+                now_boot_s
+                - max(
+                    started_boot_s, success if success is not None else started_boot_s
+                ),
             ),
             "error": self.error,
         }

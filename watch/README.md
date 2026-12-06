@@ -201,9 +201,10 @@ counts, and series by their identifying attributes only, through the same notifi
 (which intervals breached, which series rose, the newest row's time), and the
 alerter's own view of the stream: connected or not and since when, and the last row's
 time and offset. It carries metric names and numbers only, never a row's body. A series is named by its
-metric and the attributes that say which target, Service, pod or container it belongs
-to (`names.IDENTITY`); any other attribute belongs to the service that published the
-metric and is never repeated. A rules file that cannot be built is refused naming the
+metric and the attributes that say which target, stream (`streamcast.stream`),
+storage profile (`streamcast.storage.profile`), Service, pod or container it belongs
+to (`names.IDENTITY`); any other attribute belongs to the service that published
+the metric and is never repeated. A rules file that cannot be built is refused naming the
 rule and the field and the grammar it was checked against, never the value it held.
 
 A notice that cannot be delivered stays pending, in order, and is retried with backoff.
@@ -269,6 +270,9 @@ targets:
     namespace: sortie-system
     pods: {app.kubernetes.io/name: streamcast, streamcast.io/broker: sortie-broker}
     services: [sortie-broker, sortie-broker-pods]
+stats:  # optional; deploy the 0.34.0 broker before enabling this reader
+  - name: sortie-broker
+    url: http://sortie-broker:8765/stats
 ```
 
 | Row (`name`) | Type | Attributes | Value |
@@ -276,7 +280,11 @@ targets:
 | `watch.target.serving` | gauge | `watch.target`, `k8s.namespace.name` | 1 when a pod matched and every listed Service has a ready endpoint, else 0 |
 | `k8s.service.endpoint.count` | gauge | `watch.target`, `k8s.service.name`, `k8s.service.endpoint.condition=ready` | the Service's ready endpoints, each pod once across its slices |
 | `k8s.container.restart.count` | sum, cumulative, not monotonic | `watch.target`, `k8s.pod.name`, `k8s.pod.uid`, `k8s.container.name` | `restartCount`, from `initContainerStatuses` (native sidecars) and `containerStatuses` |
-| `watch.heartbeat` | gauge | `service` = `streamcast-watch-publisher` | the targets read, **only when every target was read** |
+| `streamcast.retention.age` | gauge, double seconds | `watch.target`, `streamcast.stream` | source-computed age since success, or stream open if never successful |
+| `system.filesystem.usage` | sum, cumulative, not monotonic | `watch.target`, `streamcast.storage.profile`, `system.filesystem.state=used` | used bytes |
+| `system.filesystem.limit` | sum, cumulative, not monotonic | `watch.target`, `streamcast.storage.profile` | capacity bytes |
+| `system.filesystem.utilization` | gauge, double | `watch.target`, `streamcast.storage.profile` | used / (used + available), excluding reserved blocks |
+| `watch.heartbeat` | gauge | `service` = `streamcast-watch-publisher` | the workload targets and stats sources read, **only when all were read** |
 
 Every row's `service` is `streamcast-watch-publisher`. A target is read whole or not
 at all: one request that fails (an RBAC 403, a namespace that is gone) withholds that
@@ -290,6 +298,36 @@ Services by Kubernetes' own grammar, label keys and values likewise, at least on
 label (an empty selector lists every pod), unique names. An error names the target
 and the field, never the value.
 
+Each optional `stats:` entry has a distinct RFC 1123 name within that list and an
+HTTP(S) URL without userinfo, query or fragment. A stats source is read whole or not
+at all: missing `retention` or `filesystems`, null retention (in-process maintenance),
+invalid values, HTTP failures and timeouts withhold that source's rows and the
+heartbeat. Other readable sources still publish. Failure kinds/statuses are logged
+once until recovery or a change of failure; bodies and `last_pass.error` are never
+copied. No values are carried across reads, including a kernel reboot. Each URL has
+at most one outstanding worker; completed workers are removed, so a timed-out source
+cannot occupy another source's slot.
+
+`signals.AgeOfLastSuccess` and `signals.FilesystemUse` accept values, service and
+attributes without a broker or storage dependency, and can be reused or subclassed.
+Their `threshold` method builds the existing max/above rule, with configurable
+`period`, `points`, `of`, attribute equalities and `says` text; defaults are 2 of 3
+five-minute buckets. Their overridable `stale(threshold, name, after=900, says="")`
+method builds a companion using the same stream and match, with a clear delay
+at least as long as its absence window. For example, another
+service can scope a rule with `attributes={"backup.volume": "archive"}` and name
+that volume in `says="Backup archive volume needs attention"`. Custom attributes
+are matched but never copied into series labels; configured `says` text supplies
+the service's own volume/job identity in both threshold and stale notices.
+
+`brokerstats.RETENTION` and `brokerstats.FILESYSTEM` hold the broker's example
+thresholds (10800 seconds and 0.75) once. These helpers do not install active rules.
+The deployment's watch rules YAML is the authority: its `above`, `period`, `points`,
+`of`, `match.attributes`, `says` and companion `stale.after` override these choices.
+PR 3 in hhr-infra supplies the rules that fire in production; keep helper instances
+and deployment rules in step when changing policy.
+The `system.filesystem.*` names use OTel development semantic conventions.
+
 **What it may read.** It reads the API with the service account's mounted token,
 read again for every request because Kubernetes rotates it, and the mounted CA, which
 it requires: it never sends the token to a server it cannot verify. It only ever
@@ -297,7 +335,10 @@ sends `GET`, and only to collections (pods by label selector, EndpointSlices by
 Service), never to one named object. Its Role in each target's namespace needs `list`
 on `pods` and `list` on `discovery.k8s.io` `endpointslices`, and nothing else: no Secret, no
 ClusterRole, no write verb. A failure is logged as an HTTP status or a failure's kind,
-never a response body. It holds no cloud credential.
+never a response body. It holds no cloud credential. For configured stats sources it also sends one
+credential-free GET per iteration, without following redirects; HTTPS uses the
+system trust store. This needs the broker's existing public `stats.read` permission,
+not Kubernetes RBAC or an added token.
 
 ## What the alerter announced
 
@@ -385,6 +426,17 @@ streamcast-watch spec --stream sortie-metrics
 ```
 
 ## Bounds
+
+Each stats response is capped at 8 MiB and 10 seconds; an advertised oversized body
+is refused before reading it, and an unadvertised body is read at most one byte past
+the bound. Sources are read sequentially under the existing 45-second iteration cut.
+A timed-out socket is shut down. Because DNS resolution cannot be interrupted,
+each reader permits at most one outstanding worker per URL; subsequent reads of
+that URL report an unfinished request as a read failure until it finishes, then
+read afresh.
+The publisher keeps only the current iteration's rows and one failure kind per
+configured source; no stats history is retained. One stats source adds one row per
+retention stream and three per filesystem profile per minute.
 
 | What | Time bound | Size bound |
 |---|---|---|

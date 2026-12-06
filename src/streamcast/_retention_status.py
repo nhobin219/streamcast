@@ -24,6 +24,6 @@ def entries(
             if status is None
             else status.last_retain.get(str(Path(home) / name), Pass())
         )
-        result[name] = record.entry(now=now, started_at=started_at[name])
+        result[name] = record.entry(now_boot_s=now, started_boot_s=started_at[name])
 
     return result
