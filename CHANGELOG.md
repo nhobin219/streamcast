@@ -7,7 +7,25 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
-## Unreleased
+## 0.34.0 — 2026-12-05
+
+The new `/stats` retention and filesystem fields and `last_pass.boot_s` /
+`kernel_boot_id` are additive API. Nothing is required of existing users for
+these additions.
+
+Check storage profile settings before upgrading: `upload_concurrency` must be an
+integer from 1–32 and `upload_part_size` an integer from 5 MiB–5 GiB, inclusive.
+Invalid values in `Storage.config` or service TOML now refuse startup, even when
+opening an existing log previously ignored them. Existing logs keep their
+persisted upload policy (4 workers / 16 MiB parts if created with defaults); a
+differing profile only warns once at open. To change that policy, stop the broker
+and maintenance roles, open the current log with litelink 0.15.2, call
+`log.set_config(dataclasses.replace(log.config, ...))`, close it and restart;
+follow the [API procedure](docs/API.md#host-policy-and-authorization) and keep the
+profile in sync.
+
+The published bucket must have an `AbortIncompleteMultipartUpload` lifecycle
+rule to abort incomplete multipart uploads; see [deployment guidance](docs/DEPLOY.md#container-stack).
 
 ### Added
 
@@ -29,10 +47,11 @@ there was nothing to have changed from. Everything above it is ordinary.
   age and filesystem bytes/utilization through reusable signal classes. Each source
   is accepted whole; failures and older shapes withhold its rows and the heartbeat.
   Reads use GET without credentials, a 10 s deadline and an 8 MiB response bound.
-  Outstanding workers are bounded per source URL, so a slow source cannot blind
-  healthy sources. Signal rule helpers accept windows, attribute scopes and notice
-  text, and build stale companions with the same scope. Deployment YAML remains
-  the authority for active alerts.
+  Outstanding workers are bounded per source URL. Readable sources publish while
+  the sequential reads finish within the iteration cut; a cut pass publishes nothing.
+  Signal rule helpers accept windows, attribute scopes and notice text, and build
+  stale companions with the same scope. Deployment YAML remains the authority for
+  active alerts.
   PR 2 `/stats` timings against the PR 1 head, with the same eight-stream setup:
   median **1.681 → 1.722 ms**, p95 **2.512 → 2.414 ms**. These are local request
   timings from one session on this machine, not network or deployment measurements.
@@ -41,15 +60,11 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Fixed
 
+- Release preparation checks documented watch install/image versions and the chart
+  broker image tag against the release tag before building. Publication instructions
+  require a public watch image; CI packaging names all three wheels (#288).
 - Periodic completion records preserve a subclass's type and fields through successes
   and failures; age rendering names its boot-clock inputs explicitly.
-
-This is additive API for the planned 0.34.0 minor.
-The approved #289 decisions set deployment rules to 3 h and 75%; thresholds
-are not broker configuration.
-
-### Fixed
-
 - Require litelink 0.15.2 for filename-backed uploads with bounded memory
   (litelink#241, AGE-61). A 538,954,194-byte file exhausted the publish role
   with 0.15.1’s whole-file read. Upload settings remain available through
@@ -57,8 +72,7 @@ are not broker configuration.
   TOML loading validate upload bounds before startup; existing logs keep their
   persisted policy and warn once at open on a mismatch. Deployment guidance
   documents the upstream measurement of about 618 MiB reserved address space
-  at defaults,
-  distinct from RSS and relevant to address-space caps.
+  at defaults, distinct from RSS and relevant to address-space caps.
 
 ## 0.33.0 — 2026-12-05
 
