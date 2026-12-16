@@ -22,7 +22,8 @@ from pathlib import Path
 import litelink
 import pyarrow as pa
 import pytest
-from litelink._table import DataFile
+from litelink._table import DataFile, LogTable
+from pyiceberg.table import DataScan
 
 import streamcast
 from streamcast import _maintain
@@ -256,6 +257,106 @@ def test_publish_role_retains_no_published_history(tmp_path):
             assert len(retained) <= 1, (
                 f"cycle {cycle}: {len(retained)} retained summaries"
             )
+
+
+# litelink 0.15.3's bound on a staging commit's manifest work (litelink#244).
+# Written out rather than read from litelink's own table properties: what the
+# seal role's memory rests on is this value on the table (streamcast#295).
+MANIFEST_TARGET = "commit.manifest.target-size-bytes"
+
+
+async def test_a_writer_open_gives_the_staging_table_the_manifest_target(tmp_path):
+    """A log written before the target gets it from the first writer open.
+
+    The live logs were built by litelink 0.15.1 and carry no target, so the
+    seal role's bound arrives only through an open of an existing log, which
+    is every maintainer role's and the broker's open. The setup strips the
+    target to leave the staging table as an older litelink wrote it.
+    """
+    stream = streamcast.Stream(
+        spec=streamcast.StreamSpec(name="trades", schema=streamcast.from_arrow(SCHEMA)),
+        storage=streamcast.Storage(root=tmp_path),
+    )
+    created = streamcast.StreamHandle.open(stream, initialization="create_if_absent")
+    try:
+        assert created.log is not None
+        staging = created.log._table  # noqa: SLF001
+
+        def strip() -> None:
+            with staging._table.transaction() as transaction:  # noqa: SLF001
+                transaction.remove_properties(MANIFEST_TARGET)
+
+        # A litelink that never set the target has nothing to strip, and
+        # pyiceberg refuses to remove an absent property.
+        if MANIFEST_TARGET in staging.properties:
+            staging._commit(strip)  # noqa: SLF001
+
+        staging.reload()
+        assert MANIFEST_TARGET not in staging.properties, "the setup must remove it"
+    finally:
+        await created.aclose()
+
+    opened = streamcast.StreamHandle.open(stream)
+    try:
+        assert opened.log is not None
+        staging = opened.log._table  # noqa: SLF001
+        staging.reload()
+        assert staging.properties.get(MANIFEST_TARGET) == "1048576"
+    finally:
+        await opened.aclose()
+
+
+# Enough published seals that planning once per input shows as that many
+# calls. The incident's backlog was ~8,300; the claim is per input, not a
+# size, and each seal is an Iceberg commit (~0.1 s here).
+SEALS = 32
+
+
+def test_the_compact_role_merges_without_planning_per_input(tmp_path, monkeypatch):
+    """The compact role merges a run of published seals by reading each from
+    the file the run names, never by planning the table again per input.
+
+    Planned per input, a merge of N files decodes N x N manifest entries from a
+    snapshot `staging_snapshot_retention` can expire under it, and a pass over
+    the live backlog never committed (litelink#243, #245; streamcast#295).
+    `LogTable.scan_range` is that planning reader and pyiceberg's
+    `DataScan.plan_files` the planning under it.
+    """
+    with litelink.new(
+        tmp_path,
+        "trades",
+        schema=SCHEMA,
+        sort_by=("event_ts",),
+        # Any growth is due, so the open stretch of seals is one run now.
+        config=litelink.LogConfig(target_compact_step_size=1),
+    ) as log:
+        for i in range(SEALS):
+            log.extend(rows(i, i + 1))
+            ROLES["seal"](log, True)
+
+        ROLES["publish"](log, True)
+        assert log.staging_files() == SEALS
+        assert log.published_through() == SEALS
+
+        planned: list[str] = []
+        scan_range, plan_files = LogTable.scan_range, DataScan.plan_files
+
+        def counted_scan_range(self, *args, **kwargs):
+            planned.append("scan_range")
+            return scan_range(self, *args, **kwargs)
+
+        def counted_plan_files(self, *args, **kwargs):
+            planned.append("plan_files")
+            return plan_files(self, *args, **kwargs)
+
+        monkeypatch.setattr(LogTable, "scan_range", counted_scan_range)
+        monkeypatch.setattr(DataScan, "plan_files", counted_plan_files)
+        ROLES["compact"](log, False)
+        monkeypatch.undo()
+
+        assert log.staging_files() == 1, "the run did not merge"
+        assert log.staging_rows() == SEALS
+        assert planned == []
 
 
 class TestLifecycle:

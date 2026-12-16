@@ -7,6 +7,27 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Fixed
+
+- Require litelink 0.15.3, so the seal and compact roles keep up with a backlog
+  of small staging files (#295, AGE-255). A seal decoded and rewrote one manifest
+  naming every live staging file; the seal role was OOM-killed at 512 MiB with
+  ~8,300 of them. A writer's open now gives the staging table a 1 MiB manifest
+  target (litelink#244): litelink measured a fresh process sealing five times at
+  7,400 files at 438.7 MiB with 0.15.2 and 229–231 MiB once the table is in 1 MiB
+  manifests. A table written before keeps its large manifest, and a seal still
+  decodes it whole (339 MiB in litelink's measurement), until a compaction or
+  eviction rewrites it. A compaction merge planned the whole table once per input,
+  so a pass over the backlog outlived its own snapshot and never committed; it
+  now reads each input from the file its run names, renews its claim by time and
+  commits on a fresh read (litelink#245, litelink#246): litelink measured
+  1,183.3 s before and 24.0 s after over 4,001 published seals. A merge whose run
+  changed under it without a claim commits nothing and logs a warning rather
+  than failing the pass. Nonbreaking patch: no streamcast API, wire, chart
+  template or persisted format changes.
+
 ## 0.34.0 — 2026-12-05
 
 The new `/stats` retention and filesystem fields and `last_pass.boot_s` /
