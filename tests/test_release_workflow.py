@@ -1,6 +1,7 @@
 """Exercise release guards and shell steps offline; nothing is published."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -729,3 +730,31 @@ def test_the_guard_accepts_a_real_uv_build(tmp_path):
             "--verify-tag",
         ]
     ]
+
+
+def test_every_workflow_pins_one_uv_version():
+    """Every `setup-uv` step names one exact uv version, the same in all of
+    them. Unpinned, the action installs the newest uv. uv 0.13.x builds with
+    its bundled backend even outside the `uv_build>=0.9.0,<0.12` cap the three
+    `pyproject.toml` files declare (it warns, in every green run), so 0.34.0
+    and 0.34.1 were built by a backend newer than the cap says. uv 0.14.0
+    enforces the cap instead: online it fetches `uv-build` 0.11.x from PyPI and
+    builds, but offline, as the real-build test above runs, it cannot resolve
+    it and fails, on an untouched tree. 0.13.16 is what main's last green runs
+    and the v0.34.1 release used."""
+    exact = re.compile(r"^\d+\.\d+\.\d+$")
+    pins = set()
+    paths = sorted([*WORKFLOW.parent.glob("*.yml"), *WORKFLOW.parent.glob("*.yaml")])
+    for path in paths:
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        for name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                    version = step.get("with", {}).get("version", "")
+                    assert exact.match(version), (
+                        f"{path.name} job {name} runs setup-uv without an exact "
+                        f"version: {version!r}"
+                    )
+                    pins.add(version)
+
+    assert len(pins) == 1, pins
