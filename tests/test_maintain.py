@@ -363,7 +363,7 @@ def test_the_compact_role_merges_without_planning_per_input(tmp_path, monkeypatc
 # file grows once this many published copies wait after it, and the next
 # publish swaps it in, so the open region holds at most COPIES + 1 files.
 COPIES = 3
-BOUNDARIES = 40
+BOUNDARIES = 12
 COUNTER = {
     "type": "object",
     "properties": {"i": {"type": "integer"}},
@@ -414,7 +414,7 @@ async def test_a_flushing_stream_keeps_its_published_files_bounded(tmp_path, ser
 
     Without it, every flush leaves one more early copy published until the
     in-progress file reaches a target this stream never reaches: one file per
-    boundary, 40 of them here. A catch-up, a snapshot and a `Live` view read
+    boundary, 12 of them here. A catch-up, a snapshot and a `Live` view read
     every one.
     """
     stream = counted_stream(tmp_path, litelink.LogConfig(compact_max_files=COPIES))
@@ -425,6 +425,10 @@ async def test_a_flushing_stream_keeps_its_published_files_bounded(tmp_path, ser
             published.append(stream.log.published_files())
 
         assert max(published) <= COPIES + 1, published
+        # The bound is reached and a swap brings the count back down, more than
+        # once: a stream whose file count never cycled would pass the bound by
+        # never growing to it.
+        assert published.count(COPIES + 1) >= 2, published
         stream.ensure_metadata()
         async with serve(stream) as uri:
             with pytest.raises(streamcast.NotReplayable):

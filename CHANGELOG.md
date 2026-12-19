@@ -11,10 +11,16 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 Roll forward only. A stream registered under this release from a storage
 profile with any `config` records litelink's whole `LogConfig`, including
-`compact_max_files` (null when unset), and 0.34.1 refuses that key when it
-validates the registry: a 0.34.1 broker on that registry fails to start, for
-every stream. A record from a profile without `config` records `config: null`
-and stays readable. litelink 0.15.4 also asks not to be rolled back (below).
+`compact_max_files` (null when unset). litelink 0.15.3 and earlier refuse
+that key, so the outcome of a rollback depends on the litelink it brings.
+0.34.1's image and lock pin litelink 0.15.3, and a broker built from them
+fails to start on that registry, for every stream, stopped and retired
+records not yet deleted included. `pip install streamcast==0.34.1` resolves
+`litelink>=0.15.3,<0.16` to 0.15.4, which reads the records and serves every
+stream. Rolling back is still wrong: the image puts litelink back on 0.15.3,
+which litelink 0.15.4's note (litelink#247, below) forbids. A record from a
+profile without `config` records `config: null` and every 0.34.1 install
+reads it.
 A patch: the change is additive, with no streamcast API, wire or chart template
 change; the registry record gains only litelink's new key, above. Consumers'
 pins move only to take it.
@@ -29,8 +35,8 @@ pins move only to take it.
   file per non-empty flush for weeks, and every catch-up, snapshot and `Live`
   view reads each one. With `compact_max_files=M`, the in-progress file grows once
   M published copies follow it and the next publish swaps it in unfinished, so
-  the published table holds at most its finished files plus M + 1: here, 40 flush
-  boundaries with M=3 leave at most 4 published files, and 40 with None. The cost
+  the published table holds at most its finished files plus M + 1: here, 12 flush
+  boundaries with M=3 leave at most 4 published files, and 12 with None. The cost
   is one upload of the growing file and one more published commit per growth,
   and retention removes whole files, so an unfinished in-progress file's rows can
   outlive a retention floor until it fills; litelink's `docs/API.md` gives both as
@@ -38,7 +44,9 @@ pins move only to take it.
   an existing log keeps its persisted value until `set_config` changes it
   ([`docs/API.md`](docs/API.md#host-policy-and-authorization)). An invalid value is
   refused by litelink when the stream starts, as `transition_failed`, not when the
-  profile loads.
+  profile loads, and the other streams keep serving. The record keeps the storage
+  it was registered with, so recovery is to `DELETE` the stream, fix the profile
+  and register it again.
 
 ### Fixed
 

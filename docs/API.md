@@ -906,10 +906,32 @@ retention floor until it fills: size `target_compact_size` to fill well inside
 the stream's retention. litelink's `docs/API.md` gives the upload cost as a
 formula of the configuration.
 
-A registry record dumps its profile's whole `LogConfig`, so a stream
-registered under 0.34.2 from a profile with any `config` records
-`compact_max_files`, null or not. 0.34.1 refuses that key when it validates
-the record, and its broker then fails to start, so 0.34.2 rolls forward only.
+A stream registered under 0.34.2 or later with a `config` in its profile
+stores `compact_max_files` in its registry record, null or not, because the
+record dumps the profile's whole `LogConfig`. litelink 0.15.3 and earlier
+refuse that key. The refusal comes from litelink, not streamcast, so whether
+a 0.34.1 broker starts on such a registry depends on the litelink it runs
+with:
+
+- 0.34.1's image and lock pin litelink 0.15.3. That broker refuses to start,
+  and every stream is refused with it, because the startup check covers every
+  record: stopped records, and retired records not yet deleted.
+- 0.34.1 installed from PyPI with pip resolves `litelink>=0.15.3,<0.16` to
+  0.15.4. That broker reads these records and serves every stream.
+
+Roll forward only all the same. Rolling back the image puts litelink back on
+0.15.3, which litelink 0.15.4's commit-retry fix (litelink#247) forbids: an
+older litelink would then delete without validation. The pip install works
+only because it keeps litelink 0.15.4, so it is not a rollback of the
+storage engine.
+
+A profile with `compact_max_files: 0` can still be registered (202), and the
+stream then fails to start as `transition_failed`, creating no log, while the
+other streams keep serving, across restarts too. Fixing the profile does not
+repair it, because the record keeps the storage it was registered with. To
+recover, `DELETE` the stream with its current ETag (204: it never bound, and
+its pending intent failed), correct the profile, restart the broker so the
+new profile loads, and register the stream again.
 
 To change an existing log, stop the broker and its maintenance roles, open the
 current log with litelink 0.15.2's `litelink.open(root, current_log_name)`, and

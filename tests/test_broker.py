@@ -1548,8 +1548,10 @@ async def test_storage_profile_passes_compact_max_files_to_a_new_log(config, tmp
     assert records["events"]["stream"]["storage"]["config"]["compact_max_files"] == 60
 
 
-# litelink 0.15.3's `LogConfig`, which 0.34.1 validates a registry record's
-# storage against: today's fields without the one 0.15.4 added.
+# litelink 0.15.3's `LogConfig`: today's fields without the one 0.15.4 added.
+# A registry record's storage is validated against whichever litelink the
+# broker runs, so this is the shape 0.34.1's image and lock see; a 0.34.1
+# resolved against litelink 0.15.4 sees today's.
 LogConfig0341 = make_dataclass(
     "LogConfig",
     [
@@ -1566,18 +1568,27 @@ class Storage0341(Storage):
 
 
 def test_a_0_34_1_record_shape_rejects_compact_max_files(tmp_path):
-    """A record registered under 0.34.2 cannot be opened by 0.34.1: roll forward.
+    """A record registered under 0.34.2 is refused on litelink 0.15.3 and read
+    on 0.15.4, whichever streamcast validates it.
 
     A record dumps its profile's whole `LogConfig`, so one registered from a
-    profile with any `config` carries `compact_max_files`, null or not, and
-    0.34.1's `Storage.model_validate` refuses the key; its broker then fails
-    to start. A profile without `config` records `config: null`, which 0.34.1
-    still reads.
+    profile with any `config` carries `compact_max_files`, null or not. The
+    refusal is litelink 0.15.3's: 0.34.1's image and lock pin it, and that
+    broker fails to start, while a 0.34.1 installed with pip resolves
+    litelink 0.15.4 and reads the record. Roll forward all the same, because
+    the image puts litelink back on 0.15.3, which litelink#247 forbids. A
+    profile without `config` records `config: null`, which both read.
     """
     configured = Storage(
         root=tmp_path, config=litelink.LogConfig(target_compact_size=64 << 20)
     ).model_dump(mode="json")
     assert configured["config"]["compact_max_files"] is None
+
+    # litelink 0.15.4's shape, what this branch and a pip-installed 0.34.1
+    # run, accepts the key.
+    assert Storage.model_validate(configured).config == litelink.LogConfig(
+        target_compact_size=64 << 20
+    )
 
     with pytest.raises(ValidationError) as refused:
         Storage0341.model_validate(configured)
@@ -1587,7 +1598,7 @@ def test_a_0_34_1_record_shape_rejects_compact_max_files(tmp_path):
     ]
 
     # The control: the same record without the key, and a profile without
-    # `config`, are what 0.34.1 reads.
+    # `config`, are what litelink 0.15.3 reads.
     del configured["config"]["compact_max_files"]
     assert Storage0341.model_validate(configured).config is not None
     plain = Storage(root=tmp_path).model_dump(mode="json")
