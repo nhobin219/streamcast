@@ -7,6 +7,58 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## 0.34.2 — 2026-12-19
+
+Roll forward only. A stream registered under this release from a storage
+profile with any `config` records litelink's whole `LogConfig`, including
+`compact_max_files` (null when unset). litelink 0.15.3 and earlier refuse
+that key, so the outcome of a rollback depends on the litelink it brings.
+0.34.1's image and lock pin litelink 0.15.3, and a broker built from them
+fails to start on that registry, for every stream, stopped and retired
+records not yet deleted included. `pip install streamcast==0.34.1` resolves
+`litelink>=0.15.3,<0.16` to 0.15.4, which reads the records and serves every
+stream. Rolling back is still wrong: the image puts litelink back on 0.15.3,
+which litelink 0.15.4's note (litelink#247, below) forbids. A record from a
+profile without `config` records `config: null` and every 0.34.1 install
+reads it.
+A patch: the change is additive, with no streamcast API, wire or chart template
+change; the registry record gains only litelink's new key, above. Consumers'
+pins move only to take it.
+
+### Added
+
+- Require litelink 0.15.4, whose `LogConfig.compact_max_files` passes through
+  `Storage.config` and the service TOML's `[storage_profiles.NAME.config]` with
+  no code here (#297, litelink#250, AGE-61). On a flushing log, every early copy a
+  flushed publish pushes stays published until the in-progress file reaches
+  `target_compact_size`, so a stream that takes weeks to fill it publishes one
+  file per non-empty flush for weeks, and every catch-up, snapshot and `Live`
+  view reads each one. With `compact_max_files=M`, the in-progress file grows once
+  M published copies follow it and the next publish swaps it in unfinished, so
+  the published table holds at most its finished files plus M + 1: here, 12 flush
+  boundaries with M=3 leave at most 4 published files, and 12 with None. The cost
+  is one upload of the growing file and one more published commit per growth,
+  and retention removes whole files, so an unfinished in-progress file's rows can
+  outlive a retention floor until it fills; litelink's `docs/API.md` gives both as
+  formulas of the configuration. A profile value seeds only logs created later;
+  an existing log keeps its persisted value until `set_config` changes it
+  ([`docs/API.md`](docs/API.md#host-policy-and-authorization)). An invalid value is
+  refused by litelink when the stream starts, as `transition_failed`, not when the
+  profile loads, and the other streams keep serving. The record keeps the storage
+  it was registered with, so recovery is to `DELETE` the stream, fix the profile
+  and register it again.
+
+### Fixed
+
+- litelink 0.15.4 also stops pyiceberg's own commit retry from landing two files
+  for one offset range (litelink#247): every table carries
+  `commit.retry.num-retries = 0`, which a writer's open adds to the staging table
+  and a publish to the published one, so litelink's retry, which re-runs its
+  checks, owns every retry. Do not roll back to litelink 0.15.3 or earlier
+  afterwards: they keep the property and would then delete without validation
+  until it is removed from every table by hand. Finish a rolling restart rather
+  than run mixed versions.
+
 ## 0.34.1 — 2026-12-16
 
 ### Fixed

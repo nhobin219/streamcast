@@ -51,7 +51,7 @@ registry-backed configuration uses:
 ```yaml
 image:
   repository: streamcast
-  tag: "0.34.1"
+  tag: "0.34.2"
 broker:
   authorization: streamcast:TokenFileAccess.from_env
   config:

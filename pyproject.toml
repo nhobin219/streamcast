@@ -1,6 +1,6 @@
 [project]
 name = "streamcast"
-version = "0.34.1"
+version = "0.34.2"
 description = "A JSON WebSocket pubsub framework for structured data. Every message lands in an Iceberg table: no ETL, no second copy."
 readme = "README.md"
 authors = [
@@ -22,7 +22,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "streamcast-client==0.34.1",
+    "streamcast-client==0.34.2",
     # The durable tier. NOT optional, and that was a real decision: a
     # live-only broker needs nothing from it, and litelink pulls in duckdb,
     # pyarrow and pyiceberg, which is ~124 MB of wheel for a library whose own
@@ -72,12 +72,14 @@ dependencies = [
     # the seal role's peak no longer grows with the staging file count, and
     # for a merge that reads its run by name, renews its claim and commits on
     # a fresh read (litelink#245, litelink#246), so a compaction pass over a
-    # backlog of seals no longer outlives its own snapshot (streamcast#295).
+    # backlog of seals no longer outlives its own snapshot (streamcast#295);
+    # 0.15.4 for `compact_max_files` (litelink#250) and the commit-retry fix
+    # (litelink#247).
     #
     # Capped below the next minor: under 0.x a minor is litelink's breaking
     # release, and a published streamcast must not resolve one it was never
     # tested against. Each release moves the cap deliberately.
-    "litelink>=0.15.3,<0.16",
+    "litelink>=0.15.4,<0.16",
     # The broker is one FastAPI application (`create_app`), for static
     # streams and managed ones alike, so FastAPI is not optional: there is no
     # broker without it. 0.141.1 is the release the application was built and
