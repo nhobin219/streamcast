@@ -7,7 +7,7 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
-## Unreleased
+## 0.34.2 — 2026-12-19
 
 Roll forward only. A stream registered under this release from a storage
 profile with any `config` records litelink's whole `LogConfig`, including
