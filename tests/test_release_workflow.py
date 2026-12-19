@@ -729,3 +729,22 @@ def test_the_guard_accepts_a_real_uv_build(tmp_path):
             "--verify-tag",
         ]
     ]
+
+
+def test_every_workflow_pins_one_uv_version():
+    """Every `setup-uv` step names the same uv version. Unpinned, the action
+    installs the newest uv, whose built-in build backend can fall outside the
+    `uv_build` cap the three `pyproject.toml` files declare: uv 0.14.0 did, and
+    the release's offline `uv build` (and the real-build test above) failed on
+    an untouched tree."""
+    pins = set()
+    for path in sorted(WORKFLOW.parent.glob("*.yml")):
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        for name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                    version = step.get("with", {}).get("version")
+                    assert version, f"{path.name} job {name} runs setup-uv unpinned"
+                    pins.add(version)
+
+    assert len(pins) == 1, pins
