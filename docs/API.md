@@ -557,7 +557,12 @@ later, pushing what was cut. A row then reaches the published table about `flush
 publish_every` after it is written, plus the upload. Every other pass is unflushed, so files
 still end up at litelink's targets: what a flushed publish pushes early is swapped for the
 finished file later, at the cost of uploading those rows twice and one published commit per
-log per flush. Flushes fall on wall-clock multiples of the interval, so the two processes
+log per flush. On a log with `compact_max_files` (litelink 0.15.4), it is instead swapped for
+the in-progress file once that many early copies follow it. The published table then holds at
+most its finished files plus `compact_max_files` + 1, at the cost of uploading the growing
+file once per `compact_max_files` flushes and one more published commit per growth. The
+cadence and the roles are the same either way, because the count trigger needs no flush.
+Flushes fall on wall-clock multiples of the interval, so the two processes
 agree on them across restarts. `flush_every=None` never flushes, leaving RPO to WAL
 replication (`replicate=True`), which bounds it in seconds either way. Compaction is never
 flushed.
@@ -888,6 +893,24 @@ settings, including when a managed stream retains its recorded storage intent.
 Managed streams retain the storage configuration recorded at registration;
 later profile edits do not replace it, including during managed transitions.
 
+`compact_max_files` (litelink 0.15.4, None by default) passes through the same
+way and is persisted per log like the upload settings: it applies at log
+creation, restore or migration, and an existing log keeps its persisted value
+until `set_config` changes it. A changed profile value logs no warning; only
+the upload settings are compared at open. Nothing checks the value when the
+profile loads: registration records it, and starting the stream fails as
+`transition_failed`, creating no log, when litelink refuses it (anything but
+None or an integer of at least 1). The growing in-progress file is one
+published file, and retention removes whole files, so its rows can outlive a
+retention floor until it fills: size `target_compact_size` to fill well inside
+the stream's retention. litelink's `docs/API.md` gives the upload cost as a
+formula of the configuration.
+
+A registry record dumps its profile's whole `LogConfig`, so a stream
+registered under 0.34.2 from a profile with any `config` records
+`compact_max_files`, null or not. 0.34.1 refuses that key when it validates
+the record, and its broker then fails to start, so 0.34.2 rolls forward only.
+
 To change an existing log, stop the broker and its maintenance roles, open the
 current log with litelink 0.15.2's `litelink.open(root, current_log_name)`, and
 call `log.set_config(dataclasses.replace(log.config, upload_concurrency=2,
@@ -897,6 +920,10 @@ root/name from stream metadata after migration. Keep the storage profile in sync
 to avoid a mismatch warning. There is no Streamcast HTTP control route for this
 policy change. `StreamHandle.migrate(config=...)` also carries these fields, but
 creates a successor log rather than updating the existing log's policy.
+
+`compact_max_files` changes on an existing log the same way, with litelink
+0.15.4 or later: `log.set_config(dataclasses.replace(log.config,
+compact_max_files=M, target_compact_size=T))`.
 
 HTTP callers never supply paths, URLs, WAL settings or credentials. Principals
 with `control.read` can see storage paths and published prefixes, including in

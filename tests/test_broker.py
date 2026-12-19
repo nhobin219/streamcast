@@ -15,16 +15,17 @@ import os
 import shutil
 import threading
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import field, fields, make_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_type_hints
 
 import httpx
 import litelink
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from pydantic import ValidationError
 from streamcast_client._tasks import reader, thread
 from websockets.asyncio.client import connect as raw_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -1514,3 +1515,80 @@ async def test_changed_profile_warns_once_on_managed_open(
     for warning in warnings:
         assert "events" in warning.message
         assert "upload_part_size" in warning.message
+
+
+async def test_storage_profile_passes_compact_max_files_to_a_new_log(config, tmp_path):
+    """A profile's `compact_max_files` reaches the log it creates, and its record.
+
+    It passes through `Storage.config` as litelink's `LogConfig` with no code
+    here, so what the broker upgrade rests on is that the field survives the
+    profile mapping, the registry's record and the open that creates the log.
+    """
+    profile = Storage(
+        root=tmp_path / "logs",
+        config={"compact_max_files": 60, "target_compact_size": 64 << 20},
+    )
+    config = replace(config, storage_profiles={"local": profile})
+    async with managed(config) as (owner, client, _):
+        stream = await serving(owner, client)
+        root, name = stream.log.root, stream.log.name
+
+    # Read back from disk, after the broker has let go of both: the persisted
+    # configuration is what every later open and maintainer role uses.
+    with litelink.open(root, name) as log:
+        assert log.config.compact_max_files == 60
+        assert log.config.target_compact_size == 64 << 20
+
+    registry = Registry.open(config.registry, config.broker_id)
+    try:
+        records, _ = registry.load()
+    finally:
+        registry.close()
+
+    assert records["events"]["stream"]["storage"]["config"]["compact_max_files"] == 60
+
+
+# litelink 0.15.3's `LogConfig`, which 0.34.1 validates a registry record's
+# storage against: today's fields without the one 0.15.4 added.
+LogConfig0341 = make_dataclass(
+    "LogConfig",
+    [
+        (f.name, get_type_hints(litelink.LogConfig)[f.name], field(default=f.default))
+        for f in fields(litelink.LogConfig)
+        if f.name != "compact_max_files"
+    ],
+    frozen=True,
+)
+
+
+class Storage0341(Storage):
+    config: LogConfig0341 | None = None  # ty: ignore[invalid-type-form]
+
+
+def test_a_0_34_1_record_shape_rejects_compact_max_files(tmp_path):
+    """A record registered under 0.34.2 cannot be opened by 0.34.1: roll forward.
+
+    A record dumps its profile's whole `LogConfig`, so one registered from a
+    profile with any `config` carries `compact_max_files`, null or not, and
+    0.34.1's `Storage.model_validate` refuses the key; its broker then fails
+    to start. A profile without `config` records `config: null`, which 0.34.1
+    still reads.
+    """
+    configured = Storage(
+        root=tmp_path, config=litelink.LogConfig(target_compact_size=64 << 20)
+    ).model_dump(mode="json")
+    assert configured["config"]["compact_max_files"] is None
+
+    with pytest.raises(ValidationError) as refused:
+        Storage0341.model_validate(configured)
+
+    assert [(e["loc"], e["type"]) for e in refused.value.errors()] == [
+        (("config", "compact_max_files"), "unexpected_keyword_argument")
+    ]
+
+    # The control: the same record without the key, and a profile without
+    # `config`, are what 0.34.1 reads.
+    del configured["config"]["compact_max_files"]
+    assert Storage0341.model_validate(configured).config is not None
+    plain = Storage(root=tmp_path).model_dump(mode="json")
+    assert Storage0341.model_validate(plain).config is None

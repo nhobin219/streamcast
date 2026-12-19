@@ -26,7 +26,7 @@ from litelink._table import DataFile, LogTable
 from pyiceberg.table import DataScan
 
 import streamcast
-from streamcast import _maintain
+from streamcast import _maintain, _published
 from streamcast._broker import runtime
 from streamcast._children import _supervisors
 from streamcast._maintain import ROLES, Maintain, Supervisor
@@ -357,6 +357,134 @@ def test_the_compact_role_merges_without_planning_per_input(tmp_path, monkeypatc
         assert log.staging_files() == 1, "the run did not merge"
         assert log.staging_rows() == SEALS
         assert planned == []
+
+
+# litelink 0.15.4's count trigger (litelink#250): with it, the in-progress
+# file grows once this many published copies wait after it, and the next
+# publish swaps it in, so the open region holds at most COPIES + 1 files.
+COPIES = 3
+BOUNDARIES = 40
+COUNTER = {
+    "type": "object",
+    "properties": {"i": {"type": "integer"}},
+    "required": ["i"],
+}
+
+
+def counted_stream(tmp_path, config):
+    """A stream on a local published table that replays only its last 5 rows,
+    so a subscriber from `EARLIEST` is caught up from the published table."""
+    return streamcast.StreamHandle.open(
+        streamcast.Stream(
+            spec=streamcast.StreamSpec(name="counts", schema=COUNTER, max_replay=5),
+            storage=streamcast.Storage(
+                root=tmp_path,
+                published=(tmp_path / "published").as_uri(),
+                config=config,
+            ),
+        ),
+        initialization="create_if_absent",
+    )
+
+
+async def flush_boundary(stream, sent: int) -> int:
+    """One `flush_every` boundary, as the roles meet it: rows arrive, the seal
+    and publish roles flush, and the compact role passes unflushed."""
+    await stream.send_many([{"i": sent + k} for k in range(5)])
+    ROLES["seal"](stream.log, True)
+    ROLES["publish"](stream.log, True)
+    ROLES["compact"](stream.log, False)
+    return sent + 5
+
+
+async def through(sub, last: int) -> list[int]:
+    """The offsets `sub` delivers up to and including `last`. Read to an offset
+    rather than a count, so a skipped or repeated row fails the comparison
+    instead of leaving the read waiting."""
+    got: list[int] = []
+    while not got or got[-1] < last:
+        got.append((await sub.recv())[0])
+
+    return got
+
+
+async def test_a_flushing_stream_keeps_its_published_files_bounded(tmp_path, serve):
+    """`compact_max_files` holds a flushing stream's published table to the
+    in-progress file plus that many copies, and a catch-up reads it whole.
+
+    Without it, every flush leaves one more early copy published until the
+    in-progress file reaches a target this stream never reaches: one file per
+    boundary, 40 of them here. A catch-up, a snapshot and a `Live` view read
+    every one.
+    """
+    stream = counted_stream(tmp_path, litelink.LogConfig(compact_max_files=COPIES))
+    try:
+        sent, published = 0, []
+        for _ in range(BOUNDARIES):
+            sent = await flush_boundary(stream, sent)
+            published.append(stream.log.published_files())
+
+        assert max(published) <= COPIES + 1, published
+        stream.ensure_metadata()
+        async with serve(stream) as uri:
+            with pytest.raises(streamcast.NotReplayable):
+                await streamcast.connect(uri, offset=streamcast.EARLIEST)
+
+            async with streamcast.connect(
+                uri, offset=streamcast.EARLIEST, catch_up=True
+            ) as sub:
+                got = await through(sub, sent)
+
+        assert got == list(range(1, sent + 1))
+    finally:
+        await stream.aclose()
+
+
+async def test_catchup_spans_a_swap_of_the_in_progress_file(
+    tmp_path, serve, monkeypatch
+):
+    """A catch-up that planned its read before a swap finishes it after, with
+    every offset once and in order.
+
+    The swap replaces the in-progress file and the copies it absorbed in one
+    published commit while the catch-up still reads the version it pinned,
+    and the published cleaner, run in the same hook, must leave those files
+    for it. The hook runs at the catch-up's first page query: the table is
+    open and pinned, and no row has been read from it.
+    """
+    stream = counted_stream(tmp_path, litelink.LogConfig(compact_max_files=COPIES))
+    try:
+        sent = 0
+        for _ in range(COPIES + 1):
+            sent = await flush_boundary(stream, sent)
+
+        # The in-progress file and COPIES copies published, and the growth
+        # that absorbed them owed its swap.
+        assert stream.log.published_files() == COPIES + 1
+        stream.ensure_metadata()
+        swaps: list[tuple[int, int]] = []
+        scan = _published.Table.scan
+
+        def swapping(table, *args, **kwargs):
+            if not swaps:
+                before = stream.log.published_files()
+                ROLES["publish"](stream.log, False)
+                ROLES["clean-published"](stream.log, False)
+                swaps.append((before, stream.log.published_files()))
+
+            return scan(table, *args, **kwargs)
+
+        monkeypatch.setattr(_published.Table, "scan", swapping)
+        async with serve(stream) as uri:
+            async with streamcast.connect(
+                uri, offset=streamcast.EARLIEST, catch_up=True, page_rows=4
+            ) as sub:
+                got = await through(sub, sent)
+
+        assert swaps == [(COPIES + 1, 1)], "the swap must land mid-read"
+        assert got == list(range(1, sent + 1))
+    finally:
+        await stream.aclose()
 
 
 class TestLifecycle:

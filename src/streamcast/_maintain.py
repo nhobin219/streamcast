@@ -107,7 +107,13 @@ CLEAN_PUBLISHED_EVERY: Final = 60.0
 # `publish(flush=True)` pushes whatever is sealed; both are needed, which is
 # why this is one interval and not one per role. What a flushed publish pushes
 # early is swapped for the finished file later, at the cost of uploading
-# those rows twice and one published commit per log per flush.
+# those rows twice and one published commit per log per flush. On a log with
+# `compact_max_files` (litelink 0.15.4), it is instead swapped for the
+# in-progress file once that many early copies follow it: the published table
+# then holds at most its finished files plus `compact_max_files` + 1, at the
+# cost of uploading the growing file once per `compact_max_files` flushes. The
+# cadence and the roles are the same either way, because the count trigger
+# needs no flush, so compaction stays unflushed.
 #
 # A minute, because the published table is what a catch-up, a snapshot and a
 # `Live` view's base read: a `Live` view holds every unpublished row in
