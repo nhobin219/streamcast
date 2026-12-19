@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.0
         with:
-          version: "0.13.1"
+          version: "0.13.16"
           enable-cache: true
 
       # The tag and the version in pyproject.toml are two statements of the same
@@ -178,7 +178,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.0
         with:
-          version: "0.13.1"
+          version: "0.13.16"
       - uses: actions/download-artifact@v8
         with:
           name: dist
