@@ -69,6 +69,67 @@ def test_supervisor_imports_only_stdlib():
     assert result.returncode == 0, result.stderr
 
 
+def test_role_probe_runs_without_broker_imports(tmp_path, monkeypatch):
+    (tmp_path / "status").mkdir()
+    (tmp_path / "plan.json").write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "state": "serving",
+                "boot_id": "boot",
+                "generation": 1,
+                "roles": {"clean.sortie": {"every": 10}},
+            }
+        )
+    )
+    (tmp_path / "status/clean.sortie.json").write_text(
+        json.dumps(
+            {
+                "boot_id": "boot",
+                "applied_generation": 1,
+                "heartbeat_at": supervise.time.time(),
+            }
+        )
+    )
+    commands = []
+    monkeypatch.setattr(
+        supervise.Supervisor, "run", lambda self: commands.append(self.probe) or 0
+    )
+    assert (
+        supervise.main(
+            [
+                "--status",
+                str(tmp_path / "supervise.json"),
+                "--run-dir",
+                str(tmp_path),
+                "--role",
+                "clean",
+                "--group",
+                "sortie",
+                "--",
+                "unused",
+            ]
+        )
+        == 0
+    )
+    (command,) = commands
+    result = subprocess.run(
+        command,
+        env={**os.environ, "PYTHONPROFILEIMPORTTIME": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    imported = {
+        line.rsplit("|", 1)[-1].strip().split(".")[0]
+        for line in result.stderr.splitlines()
+        if line.startswith("import time:") and "|" in line
+    }
+    assert "argparse" in imported, "import profiling must be active"
+    assert not imported.intersection({"streamcast", "litelink", "pyarrow", "duckdb"})
+
+
 def test_supervisor_restarts_child_and_records_exit(runner, monkeypatch):
     instance, children = runner
     monkeypatch.setattr(supervise.time, "time", lambda: 100)
@@ -285,9 +346,9 @@ def test_cli_passes_liveness_settings_and_command(tmp_path, monkeypatch):
     instance = instances[0]
     assert instance.command == ["custom", "--role", "seal"]
     assert instance.probe == [
-        "streamcast",
-        "probe",
-        "role",
+        sys.executable,
+        "-m",
+        "streamcast_supervise._role",
         "--run-dir",
         "/run/roles",
         "--role",

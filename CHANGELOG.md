@@ -7,6 +7,17 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Changed
+
+- The role supervisor runs its plan and heartbeat check in a subprocess that
+  imports only the standard library, keeping the timeout for a stalled read
+  (AGE-61). On the same local arm64 host, median CPU per probe fell from
+  1,676 ms to 51 ms and median wall time fell from 1,676 ms to 51 ms.
+  One idle `clean` role's process tree dropped from 166.3m to 8.3m CPU
+  over a minute at the 10-second probe period.
+
 ## 0.34.2 — 2026-12-19
 
 Roll forward only. A stream registered under this release from a storage

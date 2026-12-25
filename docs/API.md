@@ -2760,6 +2760,9 @@ library, raises the child's `oom_score_adj` to 1000 before exec, forwards SIGTER
 and SIGINT, and exits with the child's status on shutdown. Other exits restart
 after 1 second, doubling to a 60-second cap and resetting after 600 seconds of
 runtime. Consecutive failed or timed-out role probes kill and restart the child.
+The role probe reads the plan and heartbeat in a subprocess that imports only
+the standard library. The subprocess lets the supervisor time out a stalled
+read. `streamcast probe role` uses the same readiness check.
 
 The atomic status JSON overwrites one bounded record containing `pid`, `restarts`, `last_exit`
 (`code`, `signal`, `oom`, `liveness`), `oom_kills`, `child_started_at`, `heartbeat_at`

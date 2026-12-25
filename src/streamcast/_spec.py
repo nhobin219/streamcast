@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -31,8 +30,8 @@ from streamcast_client._publish import MAX_IN_FLIGHT
 
 from streamcast import _schema
 from streamcast._limits import MAX_BACKLOG, MAX_INBOUND, MAX_PUBLISHERS, MAX_REPLAY
+from streamcast_supervise._names import NAME as NAME
 
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 UPLOAD_SETTINGS = ("upload_concurrency", "upload_part_size")
 
 Initialization = Literal["open_existing", "create_if_absent", "restore_published"]
