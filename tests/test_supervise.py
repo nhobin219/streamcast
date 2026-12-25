@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -69,7 +70,8 @@ def test_supervisor_imports_only_stdlib():
     assert result.returncode == 0, result.stderr
 
 
-def test_role_probe_runs_without_broker_imports(tmp_path, monkeypatch):
+@pytest.fixture
+def role_probe_command(tmp_path, monkeypatch):
     (tmp_path / "status").mkdir()
     (tmp_path / "plan.json").write_text(
         json.dumps(
@@ -113,21 +115,59 @@ def test_role_probe_runs_without_broker_imports(tmp_path, monkeypatch):
         == 0
     )
     (command,) = commands
+    return command
+
+
+def test_role_probe_ignores_working_directory(
+    role_probe_command, tmp_path, monkeypatch
+):
+    decoy = tmp_path / "streamcast_supervise"
+    decoy.mkdir()
+    (decoy / "__init__.py").touch()
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     result = subprocess.run(
-        command,
-        env={**os.environ, "PYTHONPROFILEIMPORTTIME": "1"},
+        role_probe_command, cwd=tmp_path, capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_role_probe_imports_only_stdlib(role_probe_command):
+    # Run the module as __main__ with the supervisor's arguments so the check
+    # covers imports from executing the probe as well as loading it.
+    script = dedent(
+        """\
+        import sys
+
+        startup = set(sys.modules)
+        import runpy
+
+        module = sys.argv.pop(1)
+        try:
+            runpy.run_module(module, run_name="__main__", alter_sys=True)
+        finally:
+            allowed = sys.stdlib_module_names | {module.partition(".")[0]}
+            unexpected = sorted(
+                name for name in sys.modules.keys() - startup
+                if name.partition(".")[0] not in allowed
+            )
+            if unexpected:
+                raise SystemExit(f"Unexpected role probe imports: {', '.join(unexpected)}")
+        """
+    )
+    module_flag = role_probe_command.index("-m")
+    result = subprocess.run(
+        [
+            *role_probe_command[:module_flag],
+            "-c",
+            script,
+            *role_probe_command[module_flag + 1 :],
+        ],
         capture_output=True,
         text=True,
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
-    imported = {
-        line.rsplit("|", 1)[-1].strip().split(".")[0]
-        for line in result.stderr.splitlines()
-        if line.startswith("import time:") and "|" in line
-    }
-    assert "argparse" in imported, "import profiling must be active"
-    assert not imported.intersection({"streamcast", "litelink", "pyarrow", "duckdb"})
 
 
 def test_supervisor_restarts_child_and_records_exit(runner, monkeypatch):
@@ -347,6 +387,7 @@ def test_cli_passes_liveness_settings_and_command(tmp_path, monkeypatch):
     assert instance.command == ["custom", "--role", "seal"]
     assert instance.probe == [
         sys.executable,
+        "-P",
         "-m",
         "streamcast_supervise._role",
         "--run-dir",

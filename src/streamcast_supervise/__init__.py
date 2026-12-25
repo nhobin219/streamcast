@@ -237,8 +237,10 @@ def main(argv=None):
 
     # Keep the subprocess deadline for filesystem reads and avoid loading the broker
     # and its storage libraries at every check.
+    # A source checkout in the working directory must not shadow the installed probe.
     probe = [
         sys.executable,
+        "-P",
         "-m",
         "streamcast_supervise._role",
         "--run-dir",
