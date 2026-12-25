@@ -235,10 +235,14 @@ def main(argv=None):
     ):
         parser.error("positive probe settings and a command after -- are required")
 
+    # Keep the subprocess deadline for filesystem reads and avoid loading the broker
+    # and its storage libraries at every check.
+    # A source checkout in the working directory must not shadow the installed probe.
     probe = [
-        "streamcast",
-        "probe",
-        "role",
+        sys.executable,
+        "-P",
+        "-m",
+        "streamcast_supervise._role",
         "--run-dir",
         args.run_dir,
         "--role",

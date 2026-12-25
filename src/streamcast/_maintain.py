@@ -82,6 +82,7 @@ from streamcast_client._passes import Failed as Failed
 
 from streamcast import _metadata, _plan, _replicate, _retention, _spill
 from streamcast._process import popen
+from streamcast_supervise._names import Role
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -271,11 +272,11 @@ def _clean_published(log: litelink.WriteHandle, _flush: bool) -> None:
 
 
 ROLES: Final[dict[str, Callable[[litelink.WriteHandle, bool], None]]] = {
-    "seal": _seal,
-    "compact": _compact,
-    "publish": _publish,
-    "clean": _clean,
-    "clean-published": _clean_published,
+    Role.SEAL.value: _seal,
+    Role.COMPACT.value: _compact,
+    Role.PUBLISH.value: _publish,
+    Role.CLEAN.value: _clean,
+    Role.CLEAN_PUBLISHED.value: _clean_published,
 }
 """litelink's process split: one process per role, in pipeline order."""
 

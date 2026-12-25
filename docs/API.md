@@ -75,7 +75,7 @@ one changelog; wire compatibility remains governed by the protocol version.
 `streamcast-watch` (in `watch/`) is a subscriber that alerts on rules over streams,
 built on the client alone; see [Alerting on a stream](#alerting-on-a-stream-streamcast-watch).
 First published in 0.33.0, install it with `pip install streamcast-watch` or run
-`ghcr.io/nhobin219/streamcast-watch:0.34.2`.
+`ghcr.io/nhobin219/streamcast-watch:0.34.3`.
 
 ## `StreamHandle`
 
@@ -2760,6 +2760,9 @@ library, raises the child's `oom_score_adj` to 1000 before exec, forwards SIGTER
 and SIGINT, and exits with the child's status on shutdown. Other exits restart
 after 1 second, doubling to a 60-second cap and resetting after 600 seconds of
 runtime. Consecutive failed or timed-out role probes kill and restart the child.
+The role probe reads the plan and heartbeat in a subprocess that imports only
+the standard library. The subprocess lets the supervisor time out a stalled
+read. `streamcast probe role` uses the same readiness check.
 
 The atomic status JSON overwrites one bounded record containing `pid`, `restarts`, `last_exit`
 (`code`, `signal`, `oom`, `liveness`), `oom_kills`, `child_started_at`, `heartbeat_at`
@@ -2782,7 +2785,7 @@ reasoning. Its other command, `publish`, writes what the Kubernetes API says of 
 list of workloads to a metrics stream. First published in 0.33.0, it is installed
 with `pip install streamcast-watch` (or `pip install 'streamcast-watch[aws]'` for
 SNS and CloudWatch). The release workflow publishes its image,
-`ghcr.io/nhobin219/streamcast-watch:0.34.2`, from `docker/watch.Dockerfile`, with the
+`ghcr.io/nhobin219/streamcast-watch:0.34.3`, from `docker/watch.Dockerfile`, with the
 AWS extra installed; CI builds and checks it on every pull request.
 
 ```

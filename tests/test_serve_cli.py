@@ -28,6 +28,7 @@ from streamcast._broker import runtime
 from streamcast._broker.model import ExternalMaintain
 from streamcast._broker.registry import Registry
 from streamcast._maintain import ROLES
+from streamcast_supervise import _role
 
 SHAPE = {
     "type": "object",
@@ -256,7 +257,7 @@ def test_role_probe_checks_identity_generation_and_age(tmp_path, monkeypatch):
     status = {"boot_id": "boot", "applied_generation": 4, "heartbeat_at": 90.0}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
     status_path = tmp_path / "status/seal.default.json"
-    monkeypatch.setattr(_probe.time, "time", lambda: 100.0)
+    monkeypatch.setattr(_role.time, "time", lambda: 100.0)
     args = [
         "probe",
         "role",
