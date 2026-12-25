@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -65,6 +66,106 @@ def test_supervisor_imports_only_stdlib():
         env={"PYTHONPATH": str(Path(supervise.__file__).parents[1])},
         capture_output=True,
         text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def role_probe_command(tmp_path, monkeypatch):
+    (tmp_path / "status").mkdir()
+    (tmp_path / "plan.json").write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "state": "serving",
+                "boot_id": "boot",
+                "generation": 1,
+                "roles": {"clean.sortie": {"every": 10}},
+            }
+        )
+    )
+    (tmp_path / "status/clean.sortie.json").write_text(
+        json.dumps(
+            {
+                "boot_id": "boot",
+                "applied_generation": 1,
+                "heartbeat_at": supervise.time.time(),
+            }
+        )
+    )
+    commands = []
+    monkeypatch.setattr(
+        supervise.Supervisor, "run", lambda self: commands.append(self.probe) or 0
+    )
+    assert (
+        supervise.main(
+            [
+                "--status",
+                str(tmp_path / "supervise.json"),
+                "--run-dir",
+                str(tmp_path),
+                "--role",
+                "clean",
+                "--group",
+                "sortie",
+                "--",
+                "unused",
+            ]
+        )
+        == 0
+    )
+    (command,) = commands
+    return command
+
+
+def test_role_probe_ignores_working_directory(
+    role_probe_command, tmp_path, monkeypatch
+):
+    decoy = tmp_path / "streamcast_supervise"
+    decoy.mkdir()
+    (decoy / "__init__.py").touch()
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    result = subprocess.run(
+        role_probe_command, cwd=tmp_path, capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_role_probe_imports_only_stdlib(role_probe_command):
+    # Run the module as __main__ with the supervisor's arguments so the check
+    # covers imports from executing the probe as well as loading it.
+    script = dedent(
+        """\
+        import sys
+
+        startup = set(sys.modules)
+        import runpy
+
+        module = sys.argv.pop(1)
+        try:
+            runpy.run_module(module, run_name="__main__", alter_sys=True)
+        finally:
+            allowed = sys.stdlib_module_names | {module.partition(".")[0]}
+            unexpected = sorted(
+                name for name in sys.modules.keys() - startup
+                if name.partition(".")[0] not in allowed
+            )
+            if unexpected:
+                raise SystemExit(f"Unexpected role probe imports: {', '.join(unexpected)}")
+        """
+    )
+    module_flag = role_probe_command.index("-m")
+    result = subprocess.run(
+        [
+            *role_probe_command[:module_flag],
+            "-c",
+            script,
+            *role_probe_command[module_flag + 1 :],
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 0, result.stderr
 
@@ -285,9 +386,10 @@ def test_cli_passes_liveness_settings_and_command(tmp_path, monkeypatch):
     instance = instances[0]
     assert instance.command == ["custom", "--role", "seal"]
     assert instance.probe == [
-        "streamcast",
-        "probe",
-        "role",
+        sys.executable,
+        "-P",
+        "-m",
+        "streamcast_supervise._role",
         "--run-dir",
         "/run/roles",
         "--role",
