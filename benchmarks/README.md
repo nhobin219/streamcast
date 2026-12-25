@@ -81,11 +81,17 @@ that runs out of its own CPUs bounds the measurement and not the broker: read `d
 vCPU` before believing a ceiling. A role's probes are counted apart from the role, since
 the supervisor starts each as a process and the kernel adds its CPU to the supervisor's.
 `--probes off` puts the first probe past the end of the run, which is the only off switch
-the supervisor has.
+the supervisor has. `vCPU of 2` is everything the machine ran on those two CPUs, so what
+it shows beyond the broker, the roles and the probes is the kernel's writeback, or
+another tenant of the machine.
 
 **ack ms** runs from the moment a row was due, not from the moment it was sent. The
 schedule does not wait for the broker, so a broker that falls behind shows a growing
 latency rather than a slower test.
+
+**dropped / unacked / disconnects** are the three ways it can fail a sortie: rows that did
+not fit the publisher's 16 MiB outbox, rows still unanswered a minute after the load
+stopped, and connections that closed or were refused.
 
 **slowest /livez** is how long the event loop kept the kubelet's question waiting. The
 chart restarts a broker that takes over 5 s three times running.

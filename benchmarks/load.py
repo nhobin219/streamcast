@@ -680,6 +680,11 @@ COLUMNS = (
             for k in ("p50", "p99", "max")
         ),
     ),
+    ("dropped / unacked / disconnects", lambda r: " / ".join(
+        str(n) for n in (
+            r["rows"]["dropped"], r["rows"]["unacknowledged"], sum(r["errors"].values())
+        )
+    )),
     ("vCPU of 2", lambda r: f"{r['confined_vcpu']:.2f}"),
     ("broker", lambda r: f"{r['containers']['broker']['vcpu']:.2f}"),
     ("roles", lambda r: f"{sum(r['containers'][n]['vcpu'] for n in ROLES):.2f}"),
