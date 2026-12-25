@@ -177,6 +177,12 @@ bench-snapshot *args:
 bench-deflate *args:
     uv run python benchmarks/deflate.py {{args}}
 
+# What N sorties do to the office's broker and its five roles on two CPUs, with
+# the roles' probes and without. Linux, four CPUs and a RustFS binary, which
+# benchmarks/README.md says how to get; seven minutes a run.
+bench-load *args:
+    uv run python benchmarks/load.py {{args}}
+
 # Compose isolates each worktree; COMPOSE_PROJECT_NAME overrides that identity.
 stack_project := env("COMPOSE_PROJECT_NAME", "streamcast-" + `printf '%s' "$PWD" | cksum | cut -d ' ' -f 1`)
 stack_compose := "docker compose --project-name " + stack_project + " -f docker/compose.yml"
