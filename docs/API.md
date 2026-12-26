@@ -477,7 +477,7 @@ server closes:
 | `seal` | `seal()`, and `seal(flush=True)` once per `flush_every` | 0.25 s |
 | `compact` | `compact()` | 10 s |
 | `publish` | `publish()`, and `publish(flush=True)` once per `flush_every` | 10 s |
-| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("buffer")` when that is cheap or the file has outgrown the stream, `reclaim("staging")`, `sweep("staging")` | 10 s |
+| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("staging")`, `sweep("staging")`, then `reclaim("buffer")` when that is cheap or the file has outgrown the stream | 10 s |
 | `clean-published` | `reclaim("published")`, `sweep("published")` | 60 s |
 
 A step gets its own process when it is heavy on CPU or the network, so a minute-long push
@@ -601,7 +601,7 @@ have displaced the outage in that history. Smaller allocations are kept for
 reuse while the stream is busy. The preflight runs before litelink acquires
 the vacuum's write lock. A busy writer can grow the live allocation past 2 MiB
 in that interval, and appends then wait while the vacuum copies the larger live
-allocation.
+allocation: about 80 ms at 16 MiB live in local runs, against 2 ms at 0.1 MiB.
 A log's own `vacuum_free_ratio` (`Storage.config`, or
 `[storage_profiles.NAME.config]`) replaces both cases with a free share of the
 file. The 8 MiB minimum still applies, and `1.0` keeps the free pages for reuse.
