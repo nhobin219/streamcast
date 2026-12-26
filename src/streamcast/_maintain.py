@@ -25,11 +25,13 @@ its own process when it is heavy on CPU or the network:
 | `seal` | `seal()`, flushed per `flush_every` | pure-Python CPU work; bounds the unsealed tail |
 | `compact` | `compact()` | the heaviest CPU work; beside `seal` it would delay it |
 | `publish` | `publish()`, flushed per `flush_every` | the network: one push to a slow bucket can take a minute |
-| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("buffer")` when that is cheap or the file has outgrown the stream, `reclaim("staging")`, `sweep("staging")` | local disk, freed promptly |
+| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("staging")`, `sweep("staging")`, then optional `reclaim("buffer")` | local disk, freed promptly |
 | `clean-published` | `reclaim("published")`, `sweep("published")` | deletes and listing on the published table |
 
-Local cleanup is one process, in that order: eviction queues the files
-`reclaim` deletes, and both are metadata commits that finish in milliseconds.
+Local cleanup is one process, in that order. Buffer eviction deletes rows in
+SQLite. Staging eviction and reclaim update metadata, with eviction queuing
+files for reclaim to delete. The sweep clears stranded staging metadata
+before any buffer vacuum copies live SQLite pages.
 The published table's cleanup is apart because on object storage it is
 network calls, and a slow listing of a bucket must not delay freeing local
 disk. **`evict()` is what deletes buffer rows confirmed published** — `seal()`

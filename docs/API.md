@@ -580,7 +580,8 @@ evicts buffer rows before staging so the files proving publication remain
 available, then reclaims SQLite free pages; that reclaim can block appends.
 
 The cleaner targets 2 MiB per delete, measured from the oldest published rows
-eligible for the next delete. A row wider than the target goes on its own.
+eligible for the next delete, including record overhead for NULL columns.
+A row wider than the target goes on its own.
 After each step the cleaner waits as long as the call took, up to 0.1 s and
 within the pass's time budget, to give waiting appends a turn at SQLite's lock.
 It raises the byte target to aim for twice the bytes that arrive while the pass
@@ -592,12 +593,15 @@ cleared, before any buffer vacuum.
 
 SQLite reuses freed pages before it grows the file, so without a vacuum `buffer.db`
 keeps its high-water allocation through usual traffic and a publication outage.
-The cleaner vacuums when at least 8 MiB is free and either the live pages take
-at most 2 MiB or the file exceeds twice the largest live allocation seen
-before the last five passes that deleted rows. The second case returns space
-on a continuously written stream once five smaller deletions have displaced
-the outage in that history. Smaller allocations are kept for reuse while
-the stream is busy. Appends wait while a vacuum copies the live pages.
+The cleaner vacuums when at least 8 MiB is free and either its preflight
+estimates at most 2 MiB of live pages or the file exceeds twice the largest
+live allocation seen before the last five passes that deleted rows. The second
+case returns space on a continuously written stream once five smaller deletions
+have displaced the outage in that history. Smaller allocations are kept for
+reuse while the stream is busy. The preflight runs before litelink acquires
+the vacuum's write lock. A busy writer can grow the live allocation past 2 MiB
+in that interval, and appends then wait while the vacuum copies the larger live
+allocation.
 A log's own `vacuum_free_ratio` (`Storage.config`, or
 `[storage_profiles.NAME.config]`) replaces both cases with a free share of the
 file. The 8 MiB minimum still applies, and `1.0` keeps the free pages for reuse.

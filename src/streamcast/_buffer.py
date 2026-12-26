@@ -12,8 +12,8 @@ the write lock to its caller:
   asks for it about 2 MiB at a time.
 - **`reclaim("buffer")` is a `VACUUM`**, which copies every live page while it
   holds the lock. On a stream that is still being written, the pages it returns
-  are ones the next minute needs back. `vacuum` runs it only when the copy is
-  small or the file has outgrown the stream.
+  are ones the next minute needs back. By default `vacuum` requests it when
+  the preflight estimates a small copy or the file has outgrown the stream.
 
 **The disk's bound comes before the stall's.** A writer that always has rows
 queued seldom lets go of the lock, so a step can wait seconds for it. A pass that
@@ -146,9 +146,10 @@ def vacuum(log: litelink.WriteHandle) -> None:
     after a publication outage. A log with `vacuum_free_ratio` set is vacuumed at
     that free share instead. Otherwise it is when either holds:
 
-    - **What is left weighs no more than a step**, so the copy has little data
-      to rewrite. This is a slow stream after each deletion, and any stream
-      that stops.
+    - **The preflight estimates no more than a step of live pages**. This
+      read runs before litelink acquires the vacuum lock, so a busy writer can
+      grow the live allocation past 2 MiB between the check and the copy.
+      Appends then wait for the larger live-page copy under the write lock.
     - **The file is over twice what the buffer held** at its largest in the last
       `PEAKS` passes that deleted. Appends wait while the vacuum copies the
       live pages. Later passes reuse the space up to the observed high-water
@@ -218,15 +219,16 @@ def _arrived(db: sqlite3.Connection, weight: str, last: int) -> tuple[int, int]:
 
 
 def _weight(db: sqlite3.Connection) -> str:
-    """One row's bytes, as SQL: its columns, and 16 for its offset and header, so
-    that a row of nulls still counts."""
+    """Estimate a row's bytes as SQL. Every column takes at least one serial-type
+    byte, including NULLs. The fixed allowance covers the offset and record
+    framing, including the header-size varint."""
     columns = [
         column.replace('"', '""')
         for _, column, *_ in _all(db, "PRAGMA table_info(buffer)")
         if column != "litelink_offset"
     ]
     sizes = [
-        "16",
+        str(16 + len(columns)),
         *(f'ifnull(length(CAST("{column}" AS BLOB)), 0)' for column in columns),
     ]
     # SQLite accepts more columns in a table than terms in a flat sum.

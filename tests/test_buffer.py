@@ -18,7 +18,7 @@ import litelink
 import pyarrow as pa
 import pytest
 
-from streamcast import _buffer, _maintain
+from streamcast import _buffer, _maintain, _schema
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,7 +33,7 @@ SCHEMA = pa.schema(
 WIDE = 64 * 1024
 
 
-ROW = 100 + 6 + 16
+ROW = 100 + 6 + 16 + 2
 """What `_buffer` weighs one of `rows` at: its body, its number, and the row."""
 
 
@@ -192,6 +192,28 @@ def test_the_cleaner_can_weigh_a_wide_schema(tmp_path, monkeypatch):
         _maintain.ROLES["clean"](log, False)
 
         assert steps == [1, 1, 1]
+        assert buffered(log) == []
+
+
+def test_a_step_counts_record_headers_for_sparse_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(_buffer, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    schema = _schema.to_arrow(
+        {
+            "type": "object",
+            "properties": {
+                f"field_{i}": {"type": ["string", "null"]} for i in range(1_100)
+            },
+        }
+    )
+    with litelink.new(tmp_path, "sparse", schema=schema) as log:
+        log.extend([{"field_1099": "x"}] * 3_000)
+        publish(log)
+        steps = around_deletes(monkeypatch, log, lambda: None)
+        _buffer.evict(log)
+
+        # Even the NULL columns take one serial-type byte per row.
+        assert max(steps) * len(schema) <= _buffer.CHUNK_BYTES, steps
         assert buffered(log) == []
 
 
@@ -493,3 +515,32 @@ def test_the_buffer_is_vacuumed_past_its_free_share(
 
     assert len(buffered(log)) == live
     assert (pages(log) < held / 2) == vacuumed
+
+
+def test_a_writer_can_outgrow_the_small_vacuum_preflight(make, tmp_path, monkeypatch):
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    log = make()
+    log.extend(rows(400, WIDE))
+    publish(log)
+    _buffer.evict(log)
+    assert buffered(log) == []
+
+    allocated = pages(log)
+    [(page_size,)] = query(log, "PRAGMA page_size")
+    reclaim = log.reclaim
+
+    def refill_then_reclaim(table: str, *, min_free_ratio: float) -> None:
+        [(free,)] = query(log, "PRAGMA freelist_count")
+        assert (allocated - free) * page_size <= _buffer.CHUNK_BYTES
+        writer.extend(rows(250, WIDE))
+        [(free,)] = query(log, "PRAGMA freelist_count")
+        assert (pages(log) - free) * page_size > _buffer.CHUNK_BYTES
+        assert free * page_size >= 8 * 1024 * 1024
+        reclaim(table, min_free_ratio=min_free_ratio)
+
+    with litelink.open(tmp_path, "trades") as writer:
+        monkeypatch.setattr(log, "reclaim", refill_then_reclaim)
+        _buffer.vacuum(log)
+
+    assert _buffer.CHUNK_BYTES < pages(log) * page_size < allocated * page_size
+    assert buffered(log) == list(range(401, 651))
