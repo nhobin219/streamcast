@@ -2,7 +2,8 @@
 
 SQLite has one writer, so each of these is about how long the role may hold it
 and what it leaves if it stops part way. The interleavings are forced from
-`_buffer.sleep`, which `evict` calls exactly once between two deletes.
+`_buffer.sleep`, which `evict` calls exactly once between two deletes, and from
+`around_deletes`, where a delete waits for the lock.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 from datetime import timedelta
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import litelink
@@ -31,8 +33,17 @@ SCHEMA = pa.schema(
 WIDE = 64 * 1024
 
 
+ROW = 100 + 6 + 16
+"""What `_buffer` weighs one of `rows` at: its body, its number, and the row."""
+
+
 def rows(count: int, width: int = 100) -> list[dict]:
-    return [{"n": i, "body": "x" * width} for i in range(count)]
+    # Offset by a constant, so that every row of one width weighs the same.
+    return [{"n": 100_000 + i, "body": "x" * width} for i in range(count)]
+
+
+def steps_of(monkeypatch, count: int) -> None:
+    monkeypatch.setattr(_buffer, "CHUNK_BYTES", count * ROW)
 
 
 @pytest.fixture
@@ -83,11 +94,33 @@ def between_deletes(monkeypatch, hook: Callable[[], None]) -> None:
     monkeypatch.setattr(_buffer, "sleep", lambda _seconds: hook())
 
 
+def around_deletes(
+    monkeypatch, log: litelink.WriteHandle, wait: Callable[[], None]
+) -> list[int]:
+    """Runs `wait` where a delete waits for the write lock: after the pass has
+    chosen its rows and before they go. Returns the list each delete adds the
+    rows it took to."""
+    steps = []
+    delete = log.evict
+
+    def evict(table: str, *, end_offset: int) -> None:
+        if table == "buffer":
+            wait()
+
+        before = len(buffered(log))
+        delete(table, end_offset=end_offset)  # ty: ignore[invalid-argument-type]
+        if table == "buffer":
+            steps.append(before - len(buffered(log)))
+
+    monkeypatch.setattr(log, "evict", evict)
+    return steps
+
+
 def test_published_rows_leave_in_steps_that_let_an_append_in(make, monkeypatch):
     """Every published row goes, no other does, and the write lock is free
     between two deletes: an append does not wait for the whole pass."""
     # Not a divisor of the rows, so the last step would overrun if it could.
-    monkeypatch.setattr(_buffer, "CHUNK_ROWS", 300)
+    steps_of(monkeypatch, 300)
     log = make()
     log.extend(rows(1_000))
     publish(log)
@@ -123,8 +156,119 @@ def test_a_step_is_bounded_in_bytes(make, monkeypatch):
     assert max(steps) * WIDE <= _buffer.CHUNK_BYTES
 
 
+def test_a_step_is_sized_by_the_rows_it_deletes(make, monkeypatch):
+    """Wide rows at the front of a buffer whose mean row is narrow, unpublished
+    rows included, and narrow ones ahead of wide ones in the same step."""
+    log = make()
+    width = 256 * 1024
+    mixed = [*rows(40, width), *rows(900), *rows(40, width)]
+    log.extend(mixed)
+    publish(log)
+    log.extend(rows(20_000))
+    steps = around_deletes(monkeypatch, log, lambda: None)
+    _buffer.evict(log)
+
+    ends = list(accumulate(steps))
+    assert ends[-1] == len(mixed)
+    weights = [
+        sum(len(row["body"]) for row in mixed[end - step : end])
+        for step, end in zip(steps, ends, strict=True)
+    ]
+    assert max(weights) <= _buffer.CHUNK_BYTES
+    # And no smaller than it need be: 80 wide rows, at most 7 a step.
+    assert len(weights) <= 13
+
+
+def test_a_row_wider_than_a_step_still_leaves(make, monkeypatch):
+    monkeypatch.setattr(_buffer, "CHUNK_BYTES", 1000)
+    log = make()
+    log.extend(rows(3, 5000))
+    publish(log)
+    steps = around_deletes(monkeypatch, log, lambda: None)
+    _buffer.evict(log)
+
+    assert steps == [1, 1, 1]
+
+
+def test_the_pause_is_as_long_as_the_step_up_to_a_tenth_of_a_second(make, monkeypatch):
+    """Long enough for an append that polls to find the lock free, and no
+    longer: a step's time is mostly its own wait when the writer is busy."""
+    steps_of(monkeypatch, 100)
+    log = make()
+    log.extend(rows(400))
+    publish(log)
+    now = 0.0
+    costs = iter([0.02, 0.05, 0.3, 4.0])
+    pauses = []
+
+    def wait() -> None:
+        nonlocal now
+        now += next(costs)
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        pauses.append(seconds)
+
+    around_deletes(monkeypatch, log, wait)
+    monkeypatch.setattr(_buffer, "monotonic", lambda: now)
+    monkeypatch.setattr(_buffer, "sleep", sleep)
+    _buffer.evict(log)
+
+    assert pauses == pytest.approx([0.02, 0.05, 0.1, 0.1])
+
+
+def test_a_writer_that_keeps_the_lock_does_not_outrun_the_pass(make, monkeypatch):
+    """The disk's bound. Ten times a small step arrives in every wait for the
+    lock, so a pass of small steps would leave ten times what it deleted, and
+    each pass more than the last."""
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    steps_of(monkeypatch, 10)
+    # Its staging files are final, and past their retention, at once.
+    log = make(
+        target_seal_size=128 * 1024,
+        target_compact_size=1,
+        staging_retention=timedelta(0),
+    )
+    log.extend(rows(2_000))
+    left = []
+    for _ in range(4):
+        publish(log)
+        published = len(buffered(log))
+        with monkeypatch.context() as patch:
+            steps = around_deletes(patch, log, lambda: log.extend(rows(100)))
+            _maintain.ROLES["clean"](log, False)
+
+        # Everything that was published when the pass began.
+        assert sum(steps) == published
+        # Spread over the pass: a step makes up for one wait, not for all.
+        assert max(steps) <= 210
+        # Staging's own cleanup waits for the buffer's, so it is bounded too.
+        assert log.staging_files() == 0
+        left.append(len(buffered(log)))
+
+    # What arrived meanwhile, which is about half of what went, every time.
+    assert left == sorted(left, reverse=True)
+    assert left[0] <= 2_000 / 2 + 200
+    assert left[-1] <= 400
+
+
+def test_a_backlog_goes_in_small_steps_while_the_pass_keeps_up(make, monkeypatch):
+    """However long it is: an outage's worth of rows is no reason to stop the
+    stream while they are deleted."""
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    steps_of(monkeypatch, 10)
+    log = make()
+    log.extend(rows(1_500))
+    publish(log)
+    steps = around_deletes(monkeypatch, log, lambda: log.extend(rows(4)))
+    _buffer.evict(log)
+
+    assert steps == [10] * 150
+
+
 def test_a_pass_that_dies_between_steps_is_finished_by_the_next(make, monkeypatch):
-    monkeypatch.setattr(_buffer, "CHUNK_ROWS", 100)
+    steps_of(monkeypatch, 100)
     log = make()
     log.extend(rows(500))
     publish(log)
@@ -150,7 +294,7 @@ def test_a_pass_that_dies_between_steps_is_finished_by_the_next(make, monkeypatc
 def test_rows_litelink_holds_back_end_the_pass(make, monkeypatch):
     """Published rows whose staging files are gone wait for the next seal, and
     the pass must not go on asking for them."""
-    monkeypatch.setattr(_buffer, "CHUNK_ROWS", 100)
+    steps_of(monkeypatch, 100)
     log = make(
         target_seal_size=4096, target_compact_size=1, staging_retention=timedelta(0)
     )
@@ -200,13 +344,15 @@ def test_a_busy_buffer_reuses_its_pages_and_is_not_vacuumed(make, monkeypatch):
     """What bounds the disk without a vacuum: the file stops at the most the
     buffer held at once, because the next rows go into the pages freed."""
     monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(_buffer, "PEAKS", 2)
     log = make()
     sizes = []
-    log.extend(rows(20, WIDE))
+    log.extend(rows(40, WIDE))
     for _ in range(4):
         log.extend(rows(200, WIDE))
         publish(log)
-        log.extend(rows(20, WIDE))  # a tenth of the buffer, not yet published
+        # A sixth of the buffer not yet published, and more than one step.
+        log.extend(rows(40, WIDE))
         held = pages(log)
         _maintain.ROLES["clean"](log, False)
         assert pages(log) == held, "vacuumed"
@@ -215,13 +361,44 @@ def test_a_busy_buffer_reuses_its_pages_and_is_not_vacuumed(make, monkeypatch):
     assert max(sizes) <= sizes[0] * 1.1
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+def test_the_space_an_outage_took_comes_back_once(make, monkeypatch, restarted):
+    """On a stream that never stops, and whose file is never as free as a
+    steady one's can be: it is judged by what the stream has needed since. A
+    role that restarted judges by as many deletions, not by its first."""
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(_buffer, "PEAKS", 2)
+    log = make()
+    log.extend(rows(400, WIDE))  # what no publication has taken yet
+    sizes = []
+    for _ in range(7):
+        publish(log)
+        log.extend(rows(40, WIDE))
+        _maintain.ROLES["clean"](log, False)
+        assert len(buffered(log)) == 40
+        sizes.append(pages(log))
+        log.extend(rows(120, WIDE))
+        if restarted and len(sizes) == 1:
+            _buffer._peaks.clear()  # noqa: SLF001
+
+    # The outage's own deletion is one of the `PEAKS` until as many follow it.
+    kept, returned = sizes[: _buffer.PEAKS], sizes[_buffer.PEAKS]
+    assert len(set(kept)) == 1
+    assert returned < kept[0] / 5
+    # The file grows back to what the stream needs, and stays: one vacuum.
+    after = sizes[_buffer.PEAKS + 1 :]
+    assert min(after) > 2 * returned
+    assert max(after) < kept[0] / 2
+
+
 @pytest.mark.parametrize(
     ("ratio", "live", "vacuumed"),
     [
-        (None, 20, False),
-        (None, 1, True),
+        # More is left than one step takes, or less.
+        (None, 40, False),
+        (None, 20, True),
         # The log's own setting wins, in both directions.
-        (0.5, 20, True),
+        (0.5, 40, True),
         (1.0, 1, False),
     ],
 )
