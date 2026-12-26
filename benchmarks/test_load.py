@@ -7,6 +7,7 @@ used to be wrong in: a probe reaped mid-read, a refused row, a killed owner.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import time
 from array import array
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import asdict
 from pathlib import Path
 from textwrap import dedent
@@ -368,6 +369,28 @@ def test_a_503_and_a_timeout_are_failed_checks():
 
 # -- teardown ----------------------------------------------------------------------
 
+# Keep waiting on process identity even on Python builds without pidfd wrappers.
+# These are Linux's syscall numbers, as in tests/test_process.py.
+_PIDFD_OPEN = 434
+_PIDFD_SEND_SIGNAL = 424
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def _pidfd_open(pid: int) -> int:
+    fd = _LIBC.syscall(_PIDFD_OPEN, ctypes.c_int(pid), ctypes.c_uint(0))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+    return fd
+
+
+def _kill_pidfd(fd: int) -> None:
+    if _LIBC.syscall(_PIDFD_SEND_SIGNAL, fd, signal.SIGKILL, None, 0) < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 DRIVER = """
 import os, sys
 from pathlib import Path
@@ -392,23 +415,31 @@ with _load_keep.kept(Path(sys.argv[1])) as keeper:
 
 @pytest.mark.parametrize("killed", ["driver", "keeper", "leader"])
 def test_a_killed_owner_leaves_no_process_and_no_file(tmp_path, killed):
-    with subprocess.Popen(
-        [sys.executable, "-c", DRIVER, str(tmp_path)],
-        env=os.environ | {"PYTHONPATH": str(HERE)},
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    ) as process:
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", DRIVER, str(tmp_path)],
+            env=os.environ | {"PYTHONPATH": str(HERE)},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process,
+        ExitStack() as pidfds,
+    ):
         assert process.stdout is not None
         *pids, work = process.stdout.readline().split()
         pids = dict(
             zip(("driver", "keeper", "leader", "role"), map(int, pids), strict=True)
         )
         assert Path(work).is_dir()
-        handles = {name: os.pidfd_open(pid) for name, pid in pids.items()}
+        handles = {}
+        for name, pid in pids.items():
+            handle = _pidfd_open(pid)
+            pidfds.callback(os.close, handle)
+            handles[name] = handle
+
         try:
-            signal.pidfd_send_signal(handles[killed], signal.SIGKILL)
+            _kill_pidfd(handles[killed])
             if killed == "leader":  # the driver finds out when it next asks
                 assert select.select([handles["keeper"]], [], [], 20)[0]
 
@@ -419,9 +450,7 @@ def test_a_killed_owner_leaves_no_process_and_no_file(tmp_path, killed):
         finally:  # a failure must not leave behind what it found
             for handle in handles.values():
                 with suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(handle, signal.SIGKILL)
-
-                os.close(handle)
+                    _kill_pidfd(handle)
 
     assert not Path(work).exists()
     if killed == "leader":
@@ -470,18 +499,22 @@ def test_a_driver_killed_during_setup_leaves_no_helper(tmp_path, helper):
         [sys.executable, "-c", SETUP, str(tmp_path)],
         env=os.environ | {"PYTHONPATH": str(HERE)},
     ) as driver:
-        while not hung.exists():
-            assert driver.poll() is None, "setup ended before the helper"
-            time.sleep(0.01)
-
-        assert list(tmp_path.glob("*-load"))
-        handle = os.pidfd_open(int(hung.read_text()))
         try:
+            while not hung.exists():
+                assert driver.poll() is None, "setup ended before the helper"
+                time.sleep(0.01)
+
+            assert list(tmp_path.glob("*-load"))
+            handle = _pidfd_open(int(hung.read_text()))
+        finally:
+            # Popen waits on exit, and the hung helper keeps the driver alive.
             driver.kill()
+
+        try:
             assert select.select([handle], [], [], 10)[0], "still running"
         finally:  # a failure must not leave behind what it found
             with suppress(ProcessLookupError):
-                signal.pidfd_send_signal(handle, signal.SIGKILL)
+                _kill_pidfd(handle)
 
             os.close(handle)
 
