@@ -102,10 +102,10 @@ the session, the command, this checkout's commit, the version and commit the bro
 the machine and its boot, both CPU masks, and RustFS's version and sha256.
 
 **CPU, confined.** The broker and the roles get CPUs 0 and 1; the publishers, RustFS and
-the sampler get 2 and 3, so what they cost is not charged to the broker. A driver
-that runs out of its own CPUs bounds the measurement and not the broker: read `driver
-vCPU` before believing a ceiling. `--probes off` puts the first probe past the end of the
-run, which is the only off switch the supervisor has.
+the sampler get 2 and 3. `load CPUs vCPU, whole cores` includes all activity on the load
+CPUs, including other tenants. Read it before treating a throughput ceiling as the
+broker's. `--probes off` puts the first probe past the end of the run, which is the only
+off switch the supervisor has.
 
 `vCPU of 2, whole cores` is everything the machine ran on those two CPUs, and the five
 columns after it add up to it. A role's probes are counted apart from the role: the
@@ -115,6 +115,12 @@ it is waited for. A restarted role's first life goes the same way, so after a re
 started: the kernel's own threads, other tenants of the machine, and `/proc/stat`
 counting in whole ticks. `baseline_vcpu` in `result.json` is the same two CPUs over the 10 s
 before the run, which is what of `other` was there already.
+
+`time at full CPU` is the share of sample intervals in which the two broker cores
+together are over 95% busy, whatever the cause. CPU figures cover the load window.
+
+`offered rows/s` counts all rows offered per second of load. `acked rows/s` counts only
+the rows acknowledged before the load stops, divided by the same duration.
 
 **ack ms** is of acknowledged rows only, and runs from the moment a row was due to its
 ack: the publisher's own delay, the wait behind the 64-row window and the drain after the
@@ -150,9 +156,9 @@ broker the office would have lost.
 
 **oldest unpublished** is a sampled estimate of how far the published table trails: once a
 second, the age of the first row above the log's published watermark, by the broker's own
-stamp. A sample that could not be read is counted as missed, never as nothing waiting. Up
-to about 75 s is the design, not a backlog: rows wait for the minute's flush, five seconds
-for the seal, and a publish pass every ten.
+stamp. The worst age and the sample counts cover the load window only. A missed read
+counts as a missed sample. Up to about 75 s is the design: rows wait for the minute's
+flush, five seconds for the seal, and a publish pass every ten.
 
 **Which role is behind** is the second table under each run: the work waiting for that
 role, counted as below. `longest without a break` is the figure to read, since a role that
@@ -177,6 +183,14 @@ pages count once for each process, page cache does not count, and a process that
 exited between two samples is missed. A probe of 0.34.3 lives about 50 ms, so most are.
 So a peak near a limit is a reason to measure in a container, and one under it does not
 prove the limit is enough. `anon` is the part the kernel cannot reclaim.
+
+In the containers table, the CPU columns are in vCPU. `all of it` is the total for the
+container and its subprocesses. The broker's CPU is shown under `role vCPU`. `anon` is
+the peak sampled sum of anonymous RSS in MiB, and `limit` is the configured memory limit
+in MiB. `worst pass age s` is the maximum sampled time since the role last finished a
+pass without an error. The supervisor supplies the role's restart count, and
+`distinct errors` counts different pass and retention error messages observed in the
+role's status. RSS, pass age and both `/livez` columns also cover the drain.
 
 **Teardown.** One process owns a run, `_load_keep.py`: it starts every service and every
 setup command, and kills all of them and deletes the logs when the run ends, when

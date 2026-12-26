@@ -753,9 +753,7 @@ COLUMNS = (
         livez_failures,
     ),
     ("oldest unpublished s, sampled", lag),
-    ("write MiB/s", lambda r: f"{r['write_mib_s']:.1f}"),
-    ("device writes/s", lambda r: f"{r['device_writes_s']:.0f}"),
-    ("driver vCPU", lambda r: f"{r['load_vcpu']:.2f}"),
+    ("load CPUs vCPU, whole cores", lambda r: f"{r['load_vcpu']:.2f}"),
 )
 
 
@@ -766,7 +764,7 @@ def row(result: dict | None = None) -> str:
 
 def containers_table(result: dict) -> str:
     lines = [
-        "| container | role vCPU | supervisor | probes | all of it | sampled peak RSS sum MiB | anon | limit | worst pass age s | restarts | errors |",
+        "| container | role vCPU | supervisor | probes | all of it | sampled peak RSS sum MiB | anon | limit | worst pass age s | restarts | distinct errors |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, c in result["containers"].items():
