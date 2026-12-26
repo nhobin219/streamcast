@@ -7,7 +7,7 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
-## Unreleased
+## 0.34.4 — 2026-12-26
 
 ### Added
 
@@ -41,7 +41,7 @@ there was nothing to have changed from. Everything above it is ordinary.
   the 8 MiB floor. Appends wait during the live-page copy, which can exceed
   the preflight estimate if a writer refills the buffer before the vacuum locks
   it. A restore from a WAL replica downloads any free pages still in the file.
-  At 60 rows/s of 64 KiB each on the same ARM64 host, a policy of vacuuming at
+  At 60 rows/s of 64 KiB each on an 8-vCPU ARM64 host, a policy of vacuuming at
   95% free, from an earlier revision of this change, kept a 27.93 MiB allocation
   through eight publish/clean cycles. The rolling policy returned it to 2.99 MiB
   in an 18.8 ms vacuum, with longest append latency of 19.1 ms versus 9.0 ms
