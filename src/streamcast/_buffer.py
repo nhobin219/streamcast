@@ -1,4 +1,4 @@
-"""Freeing a log's buffer without stopping its publishers.
+"""Free a log's buffer while limiting stalls for its publishers.
 
 SQLite has one writer at a time, so whatever the clean role does to `buffer.db`
 is time in which no append commits and no publisher is answered. Both of its
@@ -18,7 +18,8 @@ the write lock to its caller:
 **The disk's bound comes before the stall's.** A writer that always has rows
 queued seldom lets go of the lock, so a step can wait seconds for it. A pass that
 kept its steps small regardless would free less than arrives and grow the file for
-ever. So `evict` weighs what arrives while it runs, and deletes twice that.
+ever. So `evict` grows its steps as rows arrive, then drains the remaining
+published prefix in one delete if the pass uses up its time for small steps.
 """
 
 from __future__ import annotations
@@ -42,13 +43,20 @@ measured at 6 to 19 ms for 2 MiB, whether in rows of 200 bytes or of 64 KiB."""
 KEEP_UP: Final = 2
 """How many times what arrives during a pass the pass deletes.
 
-More than once is what bounds the buffer: a pass can leave at most half of what
-it deleted, and what arrived in its last step. Twice leaves steps at `CHUNK_BYTES`
-until rows arrive at half the rate those delete at."""
+Twice leaves steps at `CHUNK_BYTES` until rows arrive at half the rate those
+delete at. This is a pacing target: contention can last past the next step,
+and only a finite prefix is eligible for deletion in this pass."""
+
+STEP_TIME: Final = 20.0
+"""Seconds a pass spends trying paced deletes before asking litelink to finish
+in one acquisition. Two default clean intervals give a delayed publication
+more time to drain in short steps while limiting how long pacing postpones
+completion of the prefix and staging cleanup. An in-flight delete and the
+final delete can run past it."""
 
 PAUSE_MOST: Final = 0.1
-"""The longest wait between two steps. SQLite tries a held lock again at least
-every 100 ms, so by then an append that was waiting has had its turn."""
+"""The longest wait between steps. SQLite's busy handler backs off by up to
+100 ms, so this gives a waiting append a chance to retry."""
 
 PEAKS: Final = 5
 """How many passes that deleted `vacuum` looks back over for the size a stream
@@ -56,9 +64,7 @@ needs: about five minutes at the default cadences."""
 
 _peaks: Final[WeakKeyDictionary[litelink.WriteHandle, deque[int]]] = WeakKeyDictionary()
 """What each open log's buffer weighed just before its last `PEAKS` passes that
-deleted, which is where it is largest. In memory: a role that restarts waits for
-as many more before it judges, which costs disk for a few minutes and nothing
-else."""
+deleted. The overgrown-file test needs a full history after a role restart."""
 
 
 def evict(log: litelink.WriteHandle) -> int:
@@ -73,24 +79,23 @@ def evict(log: litelink.WriteHandle) -> int:
     litelink decides what may go, on every step. The bound given it only ever
     narrows that, so a wrong one here could delay a deletion and never cause one.
 
-    **Between steps it waits as long as the step took**, up to `PAUSE_MOST`. An
-    append waiting for the lock polls for it, so steps run back to back could
-    pass the lock between themselves and leave it waiting. A step's time includes
-    its own wait for the lock, which litelink does not report apart. That is most
-    of it when the writer always has rows queued, and such a writer needs no
-    pause to get the lock back.
+    **Between steps it waits as long as the step took**, up to `PAUSE_MOST` and
+    the time left in the pacing window. An append waiting for the lock polls for
+    it, so steps run back to back could pass the lock between themselves and
+    leave it waiting. litelink reports one duration for the lock wait and delete.
 
-    **A pass that falls behind takes larger steps.** Each is `CHUNK_BYTES`, or
-    whatever brings the pass to `KEEP_UP` times the bytes that have arrived since
-    it began, if that is more. So a longer wait for the lock makes a longer
-    delete, never a longer backlog. It is judged by what arrives rather than by
-    a deadline because a publication outage leaves a backlog that takes minutes
-    to delete at any rate: with a deadline the last of it would go in one
-    `DELETE`, long enough to fail the appends waiting for it.
+    **A pass that falls behind takes larger steps.** Each targets `CHUNK_BYTES`,
+    or whatever brings the pass to `KEEP_UP` times the bytes that have arrived
+    since it began, if that is more. The arrival estimate uses rows already
+    appended, so it cannot account for time waiting for the next lock.
+    After `STEP_TIME` the cleaner finishes the captured prefix in one delete.
+    That can stall appends for as long as the remaining rows take to free, but
+    the alternative under sustained lock contention is a growing backlog.
     """
     # Read once: rows published while this runs are the next pass's, which is
     # what makes this one end.
     stop = log.published_through() + 1
+    deadline = monotonic() + STEP_TIME
     with closing(_read_only(log)) as db:
         first = _lowest(db)
         if first is None or first >= stop:
@@ -99,16 +104,22 @@ def evict(log: litelink.WriteHandle) -> int:
         weight = _weight(db)
         [(last,)] = _all(db, "SELECT max(litelink_offset) FROM buffer")
         held, _size = _pages(db)
-        _peaks.setdefault(log, deque(maxlen=PEAKS)).append(held)
+        initial = first
         came = gone = 0
         while first is not None and first < stop:
+            if monotonic() >= deadline:
+                log.evict("buffer", end_offset=stop)
+                first = _lowest(db)
+                break
+
             size, last = _arrived(db, weight, last)
             came += size
             budget = max(CHUNK_BYTES, KEEP_UP * came - gone)
             end, size = _step(db, weight, first, stop, budget)
             started = monotonic()
             log.evict("buffer", end_offset=end)
-            sleep(min(monotonic() - started, PAUSE_MOST))
+            finished = monotonic()
+            sleep(min(finished - started, PAUSE_MOST, max(0.0, deadline - finished)))
             gone += size
             before, first = first, _lowest(db)
             # litelink can hold back rows that are published: with no staging
@@ -117,7 +128,12 @@ def evict(log: litelink.WriteHandle) -> int:
             if first == before:
                 break
 
-    return stop
+        if first != initial:
+            _peaks.setdefault(log, deque(maxlen=PEAKS)).append(held)
+
+    # A missing proof can leave rows below the watermark. Give staging back
+    # only the part we actually drained, even after the full-prefix delete.
+    return stop if first is None else min(stop, first)
 
 
 def vacuum(log: litelink.WriteHandle) -> None:
@@ -130,23 +146,22 @@ def vacuum(log: litelink.WriteHandle) -> None:
     after a publication outage. A log with `vacuum_free_ratio` set is vacuumed at
     that free share instead. Otherwise it is when either holds:
 
-    - **What is left weighs no more than a step**, so the copy holds the lock no
-      longer than a delete does. This is a slow stream after each deletion, and
-      any stream that stops.
+    - **What is left weighs no more than a step**, so the copy has little data
+      to rewrite. This is a slow stream after each deletion, and any stream
+      that stops.
     - **The file is over twice what the buffer held** at its largest in the last
-      `PEAKS` passes that deleted. On a busy stream the copy is the seconds of rows not yet
-      published, and appends wait for all of it: measured at about 0.5 s for
-      30 MiB. That is paid once per outage, because the file has to outgrow the
-      stream again before the next.
+      `PEAKS` passes that deleted. Appends wait while the vacuum copies the
+      live pages. Later passes reuse the space up to the observed high-water
+      allocation, so it takes another increase relative to recent live sizes
+      to trigger this condition again.
 
-    A free share cannot tell those apart by itself. A steady stream's file is up
-    to 94% free after each deletion, and one three times too large for its
-    stream can be less.
+    The free share also varies with how many rows are waiting for publication,
+    so recent live allocations identify how much space the stream usually needs.
 
     litelink adds its own floor to every case: it never vacuums for less than
-    8 MiB. With WAL replication the free pages are replicated too, so a restore
-    downloads a file up to twice the size the stream needs, and one of the
-    outage's size until the vacuum after it.
+    8 MiB of free pages. With WAL replication a restore downloads the free
+    pages too, including the allocation a publication outage leaves on disk
+    until a vacuum runs.
     """
     ratio = log.config.vacuum_free_ratio
     if ratio is None:
@@ -172,7 +187,7 @@ def _step(
     The rows are weighed one by one, because the mean of the buffer says nothing
     of the ones at its front: newer rows, or rows not published yet, may be a
     thousandth of their width. It reads about what the delete is going to
-    overwrite, and holds no lock.
+    overwrite and finishes before the delete asks for the write lock.
     """
     taken = 0
     with closing(
@@ -210,8 +225,20 @@ def _weight(db: sqlite3.Connection) -> str:
         for _, column, *_ in _all(db, "PRAGMA table_info(buffer)")
         if column != "litelink_offset"
     ]
-    sizes = (f'ifnull(length(CAST("{column}" AS BLOB)), 0)' for column in columns)
-    return " + ".join(["16", *sizes])
+    sizes = [
+        "16",
+        *(f'ifnull(length(CAST("{column}" AS BLOB)), 0)' for column in columns),
+    ]
+    # SQLite accepts more columns in a table than terms in a flat sum.
+    # Group the additions so weighing a wide schema stays under its depth limit.
+    terms_per_group = 256
+    while len(sizes) > terms_per_group:
+        sizes = [
+            f"({' + '.join(sizes[start : start + terms_per_group])})"
+            for start in range(0, len(sizes), terms_per_group)
+        ]
+
+    return " + ".join(sizes)
 
 
 def _read_only(log: litelink.WriteHandle) -> sqlite3.Connection:

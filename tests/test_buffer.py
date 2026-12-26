@@ -2,7 +2,7 @@
 
 SQLite has one writer, so each of these is about how long the role may hold it
 and what it leaves if it stops part way. The interleavings are forced from
-`_buffer.sleep`, which `evict` calls exactly once between two deletes, and from
+`_buffer.sleep`, which `evict` calls after each paced delete, and from
 `around_deletes`, where a delete waits for the lock.
 """
 
@@ -47,7 +47,8 @@ def steps_of(monkeypatch, count: int) -> None:
 
 
 @pytest.fixture
-def make(tmp_path):
+def make(tmp_path, monkeypatch):
+    monkeypatch.setattr(_buffer, "monotonic", lambda: 0.0)
     with contextlib.ExitStack() as stack:
 
         def new(**config) -> litelink.WriteHandle:
@@ -179,6 +180,21 @@ def test_a_step_is_sized_by_the_rows_it_deletes(make, monkeypatch):
     assert len(weights) <= 13
 
 
+def test_the_cleaner_can_weigh_a_wide_schema(tmp_path, monkeypatch):
+    monkeypatch.setattr(_buffer, "CHUNK_BYTES", 256)
+    monkeypatch.setattr(_buffer, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
+    schema = pa.schema([pa.field(f"field_{i}", pa.string()) for i in range(1_100)])
+    with litelink.new(tmp_path, "wide", schema=schema) as log:
+        log.extend([{"field_1099": "x" * 128}] * 3)
+        publish(log)
+        steps = around_deletes(monkeypatch, log, lambda: None)
+        _maintain.ROLES["clean"](log, False)
+
+        assert steps == [1, 1, 1]
+        assert buffered(log) == []
+
+
 def test_a_row_wider_than_a_step_still_leaves(make, monkeypatch):
     monkeypatch.setattr(_buffer, "CHUNK_BYTES", 1000)
     log = make()
@@ -235,8 +251,16 @@ def test_a_writer_that_keeps_the_lock_does_not_outrun_the_pass(make, monkeypatch
     for _ in range(4):
         publish(log)
         published = len(buffered(log))
+        waits = 0
+
+        def wait() -> None:
+            nonlocal waits
+            waits += 1
+            assert waits <= 20, "a pass of fixed small steps cannot keep up"
+            log.extend(rows(100))
+
         with monkeypatch.context() as patch:
-            steps = around_deletes(patch, log, lambda: log.extend(rows(100)))
+            steps = around_deletes(patch, log, wait)
             _maintain.ROLES["clean"](log, False)
 
         # Everything that was published when the pass began.
@@ -253,9 +277,62 @@ def test_a_writer_that_keeps_the_lock_does_not_outrun_the_pass(make, monkeypatch
     assert left[-1] <= 400
 
 
+def test_repeated_lock_delays_make_the_pass_finish_its_prefix(make, monkeypatch):
+    """Even a wait that outlasts the pacing budget gets one more acquisition.
+    Publication during that wait leaves both rows and proof for the next pass."""
+    steps_of(monkeypatch, 10)
+    log = make(
+        target_seal_size=8192,
+        target_compact_size=1,
+        staging_retention=timedelta(0),
+        staging_snapshot_retention=timedelta(0),
+    )
+    log.extend(rows(250))
+    now = 0.0
+    monkeypatch.setattr(_buffer, "monotonic", lambda: now)
+    pauses = []
+    monkeypatch.setattr(_buffer, "sleep", pauses.append)
+    staged = []
+    monkeypatch.setattr(
+        _buffer, "vacuum", lambda log: staged.append(log.staging_files())
+    )
+
+    waits = 0
+
+    def wait() -> None:
+        nonlocal now, waits
+        now += _buffer.STEP_TIME + 1
+        log.extend(rows(100))
+        if not waits:
+            publish(log)
+
+        waits += 1
+        assert waits <= 2, "the pass keeps trying paced deletes"
+
+    for _ in range(4):
+        waits = 0
+        publish(log)
+        published = len(buffered(log))
+        old_files = set((database(log).parent / "data").rglob("*.parquet"))
+        assert old_files
+        passes = len(staged)
+
+        with monkeypatch.context() as patch:
+            steps = around_deletes(patch, log, wait)
+            _maintain.ROLES["clean"](log, False)
+
+        assert steps == [10, published - 10]
+        assert len(buffered(log)) == 200
+        assert len(staged) == passes + 1
+        assert staged[-1] == log.staging_files() > 0
+        assert not any(path.exists() for path in old_files)
+
+    assert pauses == [0.0] * 4
+
+
 def test_a_backlog_goes_in_small_steps_while_the_pass_keeps_up(make, monkeypatch):
-    """However long it is: an outage's worth of rows is no reason to stop the
-    stream while they are deleted."""
+    """A backlog is no reason to grow deletes while they keep pace and fit
+    within the pass's time budget."""
     monkeypatch.setattr(_buffer, "sleep", lambda _seconds: None)
     steps_of(monkeypatch, 10)
     log = make()
@@ -313,6 +390,7 @@ def test_rows_litelink_holds_back_end_the_pass(make, monkeypatch):
 
     assert len(asked) == 1
     assert len(buffered(log)) == 500
+    assert log not in _buffer._peaks  # noqa: SLF001
 
 
 def test_a_publish_during_the_pass_keeps_its_proof(make, monkeypatch):

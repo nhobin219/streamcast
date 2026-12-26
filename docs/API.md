@@ -579,28 +579,30 @@ can grow the buffer without bound. `staging_max_bytes` limits staging, and
 evicts buffer rows before staging so the files proving publication remain
 available, then reclaims SQLite free pages; that reclaim can block appends.
 
-Both steps on the buffer hold SQLite's one write lock, so the cleaner keeps each
-hold short. It deletes published rows about 2 MiB at a time, and after each delete it
-waits as long as that took, up to 0.1 s. **A pass deletes at least twice what arrives
-while it runs.** On a stream whose writer seldom lets go of the lock, that takes larger
-deletes, each as large as the wait for the lock was long. So the buffer stays bounded
-at any rate the broker accepts, and what gives way is the length of a stop. A pass over
-one flush's rows can then take up to half the flush interval, which adds as much to the
-85 seconds above.
+The cleaner targets 2 MiB per delete, measured from the oldest published rows
+eligible for the next delete. A row wider than the target goes on its own.
+After each step the cleaner waits as long as the call took, up to 0.1 s and
+within the pass's time budget, to give waiting appends a turn at SQLite's lock.
+It raises the byte target to aim for twice the bytes that arrive while the pass
+runs. After 20 seconds of paced cleanup it asks litelink to delete
+the rest of the pass's published prefix in one call. The in-flight and final
+deletes can run past the budget, stall appends, and add to the 85 seconds above.
+Staging cleanup follows the buffer deletion and stops at the prefix actually
+cleared, before any buffer vacuum.
 
 SQLite reuses freed pages before it grows the file, so without a vacuum `buffer.db`
-stays at the most the buffer has held at once: the arrivals above, or the whole
-backlog of a publication outage. The cleaner vacuums it, when at least 8 MiB is
-free, in two cases: when what is left in it is 2 MiB or less, so that the vacuum
-takes no longer than a delete, and when the file is over twice the most the buffer
-held in the last five passes that deleted from it. The second is what returns an outage's space on a
-stream that is still being written, about five minutes after publication catches up;
-appends wait while the rows still in the buffer are copied. An outage that
-less than doubled the file is not returned. A log's own `vacuum_free_ratio`
-(`Storage.config`, or `[storage_profiles.NAME.config]`) replaces both cases with a
-free share of the file; `1.0` never vacuums. With WAL replication a restore
-downloads the free pages too, so lower the ratio for such a log if restore time
-matters more than append latency.
+keeps its high-water allocation through usual traffic and a publication outage.
+The cleaner vacuums when at least 8 MiB is free and either the live pages take
+at most 2 MiB or the file exceeds twice the largest live allocation seen
+before the last five passes that deleted rows. The second case returns space
+on a continuously written stream once five smaller deletions have displaced
+the outage in that history. Smaller allocations are kept for reuse while
+the stream is busy. Appends wait while a vacuum copies the live pages.
+A log's own `vacuum_free_ratio` (`Storage.config`, or
+`[storage_profiles.NAME.config]`) replaces both cases with a free share of the
+file. The 8 MiB minimum still applies, and `1.0` keeps the free pages for reuse.
+With WAL replication a restore downloads the free pages too, so lower the
+ratio for such a log if restore time matters more than append latency.
 
 The published table is what a catch-up, a snapshot and a `Live` view read, so this is also
 their freshness: a `Live` view holds every row not yet published in memory, up to

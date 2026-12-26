@@ -260,12 +260,13 @@ def _clean(log: litelink.WriteHandle, _flush: bool) -> None:
     # staging files are what proves to litelink that a buffer row is published.
     # So staging gives up only what the buffer's own pass covered: a publish
     # that lands while it runs would otherwise lose its proof before its rows,
-    # and they would stay buffered until the next seal is published.
+    # and they would stay buffered until the next seal is published. Copying
+    # live buffer pages in a vacuum can wait until after those files are freed.
     end = _buffer.evict(log)
     log.evict("staging", end_offset=end)
-    _buffer.vacuum(log)
     log.reclaim("staging")
     log.sweep("staging")
+    _buffer.vacuum(log)
 
 
 def _clean_published(log: litelink.WriteHandle, _flush: bool) -> None:

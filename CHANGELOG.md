@@ -11,23 +11,34 @@ there was nothing to have changed from. Everything above it is ordinary.
 
 ### Fixed
 
-- The `clean` role no longer stops every publisher of a busy stream for seconds
-  at a time (AGE-61). Each pass deleted a minute of published rows from
-  `buffer.db` in one statement and then vacuumed the file, both under SQLite's
-  one write lock. It now deletes about 2 MiB (at most 1,000 rows) at a time,
-  waiting as long as each delete took before the next, and vacuums only once 95%
-  of the file is free, or the log's `vacuum_free_ratio` when that is set. At
-  1,556 rows/s from 100 publishers on 2 CPUs, on one machine in one session, the
-  longest stop fell from 2.9 s to 0.10 s and ack p99 from 3,379 ms to 107 ms; at
-  1,040 rows/s, from 3.9 s to 0.13 s and from 2,378 ms to 50 ms.
+- The `clean` role frees a log's published buffer rows in paced deletes
+  targeting 2 MiB of the oldest eligible rows (AGE-61). It raises that target
+  as needed to keep up with appends. After 20 seconds of paced cleanup it
+  requests a single delete for the rest of the pass's published prefix, so
+  write-lock contention can cause a longer stall without leaving a growing
+  cleanup backlog. Staging cleanup stops at the prefix the buffer has cleared.
+  In a 310-second paired ARM64 run with 100-row frames, the old cleaner on
+  `main` and the paced cleaner both cleared all five published prefixes.
+  They acknowledged 17,901 and 18,835 rows/s, with longest gaps of 1.479 s
+  and 0.508 s respectively. The paced cleaner reused a 315 MiB buffer after
+  the second minute. In paired 100-publisher runs on the same host, ack p99
+  with the reviewed and paced cleaners was 68.9 and 53.6 ms at 1,040 rows/s,
+  and 192.6 and 150.9 ms at 1,556 rows/s. The longest gaps were 0.135 and
+  0.137 s at the lower rate, and 0.165 and 0.104 s at the higher rate.
 
 ### Changed
 
-- `buffer.db` keeps the size of the most it has held at once instead of
-  shrinking every minute, because SQLite reuses the pages a delete frees. The
-  vacuum still returns the space a publication outage took once publication has
-  caught up. Its write-ahead log is smaller: 8 to 10 MiB at most in the runs
-  above, from 309 to 492 MiB.
+- `buffer.db` reuses freed pages. With at least 8 MiB free, the cleaner vacuums
+  when live pages take at most 2 MiB or when the file exceeds twice the peak
+  live allocation seen before the last five productive clean passes. This
+  returns space from a large publication outage even on an active stream.
+  An explicit `vacuum_free_ratio` replaces this heuristic and still uses
+  the 8 MiB floor. Appends wait during the live-page copy, and a restore
+  from a WAL replica downloads any free pages still in the file.
+  At 60 rows/s of 64 KiB each on the same ARM64 host, the reviewed 95% policy
+  kept a 27.93 MiB allocation through eight publish/clean cycles. The rolling
+  policy returned it to 2.99 MiB in an 18.8 ms vacuum, with longest append
+  latency of 19.1 ms versus 9.0 ms under the 95% policy.
 
 ## 0.34.3 — 2026-12-25
 
