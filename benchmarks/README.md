@@ -9,7 +9,7 @@ just bench-snapshot              # reading a stream's history: 100k rows in 1, 4
 just bench-snapshot --rows 1000000 --logs 1 8
 just bench-load                  # the office's broker and roles, 100 sorties
 just bench-load --publishers 12 50 100 200
-just bench-load --rate 5.2 10.4 20.8 --probes office
+just bench-load --rate 5.2 10.4 20.8 --probes on
 ```
 
 Three numbers, because three different things could be the bottleneck and only one
@@ -60,52 +60,119 @@ what N sorties send. Each value of `--publishers`, `--rate` and `--probes` is a 
 its own, on a fresh broker and an empty log, and prints one row; `--output` keeps each
 run's logs, its `result.json` and a sample a second in `samples.jsonl`.
 
+It measures a load on this machine; it does not size a node. The list at the end is what
+a real broker has and this leaves out, and any claim about one has to name them.
+
 It needs Linux, four CPUs and a RustFS binary, the version the replication tier runs. A
 container would do for the store but not for this: it has to be pinned to the
-publishers' CPUs. Fetching it is setup; a run itself never leaves loopback.
+publishers' CPUs. Fetching it is setup; a run itself never leaves loopback. Each step
+of the recipe waits on the one before, so an archive that did not arrive whole, or is not
+the pinned one, is never opened.
 
 ```sh
 version=1.0.0-rc.4 arch=aarch64    # or x86_64
-curl -sSLO "https://github.com/rustfs/rustfs/releases/download/$version/rustfs-linux-$arch-gnu-v$version.zip"
-sha256sum --check --ignore-missing <<EOF
+archive="rustfs-linux-$arch-gnu-v$version.zip"
+curl -fsSLO "https://github.com/rustfs/rustfs/releases/download/$version/$archive" &&
+sha256sum --check --strict --ignore-missing <<EOF &&
 f3acebb751620d940c87882afc811210fc2e186f457978b83819a04df6087722  rustfs-linux-aarch64-gnu-v$version.zip
 aef6252edbd37b4652362b7c70b766fa5c3a1de1784f12ac7c94e8e92fda05f0  rustfs-linux-x86_64-gnu-v$version.zip
 EOF
-unzip "rustfs-linux-$arch-gnu-v$version.zip" -d ~/rustfs
+unzip "$archive" -d ~/rustfs && chmod +x ~/rustfs/rustfs
 just bench-load --rustfs ~/rustfs/rustfs --data /a/real/disk --output load-results
 ```
+
+**Comparing releases.** `--install` names the virtualenv whose broker and roles run; the
+publishers and the measuring are always this checkout's. One session of the three probe
+settings, 0.34.2's own probes against 0.34.3's and none:
+
+```sh
+git worktree add ../streamcast-0.34.2 v0.34.2
+(cd ../streamcast-0.34.2 && uv sync --frozen --no-dev)
+export session=probes-1
+just bench-load --session $session --probes on --install ../streamcast-0.34.2/.venv ...
+just bench-load --session $session --probes on off ...
+```
+
+Only runs of one `--session` belong in one table. Each `result.json` has its `provenance`:
+the session, the command, this checkout's commit, the version and commit the broker ran,
+the machine and its boot, both CPU masks, and RustFS's version and sha256.
 
 **CPU, confined.** The broker and the roles get CPUs 0 and 1; the publishers, RustFS and
 the sampler get 2 and 3, so what they cost is not charged to the broker. A driver
 that runs out of its own CPUs bounds the measurement and not the broker: read `driver
-vCPU` before believing a ceiling. A role's probes are counted apart from the role, since
-the supervisor starts each as a process and the kernel adds its CPU to the supervisor's.
-`--probes off` puts the first probe past the end of the run, which is the only off switch
-the supervisor has. `vCPU of 2` is everything the machine ran on those two CPUs, so what
-it shows beyond the broker, the roles and the probes is the kernel's writeback, or
-another tenant of the machine.
+vCPU` before believing a ceiling. `--probes off` puts the first probe past the end of the
+run, which is the only off switch the supervisor has.
 
-**ack ms** runs from the moment a row was due, not from the moment it was sent. The
-schedule does not wait for the broker, so a broker that falls behind shows a growing
-latency rather than a slower test.
+`vCPU of 2, whole cores` is everything the machine ran on those two CPUs, and the five
+columns after it add up to it. A role's probes are counted apart from the role: the
+supervisor starts each as a process, and the kernel adds its CPU to the supervisor's when
+it is waited for. A restarted role's first life goes the same way, so after a restart
+`roles` and `probes` are `n/a`. `other` is the remainder, nothing the benchmark
+started: the kernel's own threads, other tenants of the machine, and `/proc/stat`
+counting in whole ticks. `baseline_vcpu` in `result.json` is the same two CPUs over the 10 s
+before the run, which is what of `other` was there already.
 
-**dropped / unacked / disconnects** are the three ways it can fail a sortie: rows that did
-not fit the publisher's 16 MiB outbox, rows still unanswered a minute after the load
-stopped, and connections that closed or were refused.
+**ack ms** is of acknowledged rows only, and runs from the moment a row was due to its
+ack: the publisher's own delay, the wait behind the 64-row window and the drain after the
+load stops are all in it. The schedule does not wait for the broker, so a broker that falls
+behind shows a growing latency rather than a slower test. A row that was never
+acknowledged is in no percentile, so once `in flight` or `never sent` is not 0 the
+percentiles are of the rows that did well.
 
-**slowest /livez** is how long the event loop kept the kubelet's question waiting. The
-chart restarts a broker that takes over 5 s three times running.
+**What became of the rest**, each offered row in one column. The drain is the minute after
+the load stops.
 
-**oldest unpublished** is how far the published table trails. Up to about 75 s is the
-design, not a backlog: rows wait for the minute's flush, five seconds for the seal, and a
-publish pass every ten. What shows a role falling behind is the figure growing from
-one minute to the next, `result.json`'s `backlog_*` at the stop against the worst, and
-whether `publish.caught_up` came true once the load stopped.
+| Column | Rows |
+|---|---|
+| `acked late` | acknowledged during the drain: late, and safe |
+| `in flight` | sent, and unanswered when the drain ended: the broker may have them or not |
+| `never sent` | still behind the window then, so the broker never saw them |
+| `rejected` | refused by the broker |
+| `dropped` | did not fit the publisher's 16 MiB outbox |
 
-**Peak RSS** covers every process in the container, so a probe counts against the role's
-limit as it does in the office. The limits are compared and not enforced, because an
-ordinary process cannot give itself a cgroup: a peak past one is an OOM kill there, and
-only a large number here. `peak anon` is the part the kernel cannot reclaim.
+A sortie would go on sending the third and fourth; the benchmark discards them.
+`disconnects` counts connections that closed or were refused.
+
+**/livez.** `slowest /livez` is asked every second and waited for up to 30 s. `kubelet
+checks failed` asks as the chart's liveness probe does, every 10 s with a 5 s timeout, and
+prints the failures and the longest run of them. Anything but a 200 is a failure, and a
+timeout's time counts. The chart restarts the broker at three in a row. The benchmark does
+not: a run of three or more says a kubelet would have, and the figures after it are of a
+broker the office would have lost.
+
+**oldest unpublished** is a sampled estimate of how far the published table trails: once a
+second, the age of the first row above the log's published watermark, by the broker's own
+stamp. A sample that could not be read is counted as missed, never as nothing waiting. Up
+to about 75 s is the design, not a backlog: rows wait for the minute's flush, five seconds
+for the seal, and a publish pass every ten.
+
+**Which role is behind** is the second table under each run: the work that role's next pass
+would take. `longest without a break` is the figure to read, since a role that keeps up
+empties its queue within a pass or two.
+
+| Work due to | Counts |
+|---|---|
+| `seal` | files the appender has cut and nobody has written |
+| `compact` | files litelink's merge rule takes now |
+| `publish` | files sealed before the last flush, and merged files owed a swap |
+| `clean` | published rows still in the buffer |
+| `clean files`, `clean-published` | deletions past their grace period |
+
+What the design holds back is apart, in `result.json`'s `backlog.kept_at_end`: files sealed
+since the last flush, published files kept in staging, and deletions in their grace.
+
+**Peak RSS** is the most seen at one sample a second, summed over the container's processes,
+or the role's own high-water mark when that is more. It is not a cgroup's charge: shared
+pages count once for each process, page cache does not count, and a process that peaked and
+exited between two samples is missed. A probe of 0.34.3 lives about 50 ms, so most are.
+So a peak near a limit is a reason to measure in a container, and one under it does not
+prove the limit is enough. `anon` is the part the kernel cannot reclaim.
+
+**Teardown.** One process owns a run, `_load_keep.py`: it starts every service, and kills
+all of them and deletes the logs when the run ends, when `load.py` dies in any way, and
+when a service dies by itself, which fails the run. Killing `load.py` and its keeper in
+the same instant is the one thing that leaves processes behind. The broker's control token
+is written to its standard input and is never in a file.
 
 Where the defaults come from:
 
@@ -121,7 +188,8 @@ Where the defaults come from:
 | `--burst` 16 rows, at random times | assumed | sortie gathers lines for up to a second (`streamcast_batch_s`), so a tool's output arrives together |
 
 What it leaves out, each of which a real broker has: published history (the log starts
-empty), other streams, subscribers, S3's latency, and the hourly retention and
-sweeps. `clean` deletes a superseded file only after 15 minutes and `clean-published`
+empty), other streams, subscribers, S3's latency, other pods on the node's CPUs, memory
+limits that are enforced, a kubelet that restarts what it finds unhealthy, and the hourly
+retention and sweeps. `clean` deletes a superseded file only after 15 minutes and `clean-published`
 after an hour, so a run shorter than that times their passes and not their deletes:
 `--seconds 1500` reaches the first.

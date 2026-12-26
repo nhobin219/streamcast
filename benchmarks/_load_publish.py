@@ -27,7 +27,7 @@ from array import array
 from collections import Counter, deque
 from collections.abc import Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import msgspec
@@ -109,13 +109,26 @@ class Work:
 
 @dataclass
 class Counts:
+    """What became of every row offered. Each is in exactly one of
+    `acknowledged_in_window`, `acknowledged_late`, `rejected`, `dropped`,
+    `in_flight` and `never_sent`, so the six add up to `offered`."""
+
     offered: int = 0
     offered_bytes: int = 0
-    acknowledged: int = 0
     acknowledged_in_window: int = 0
-    dropped: int = 0
+    """Before the load stopped."""
+    acknowledged_late: int = 0
+    """While the publishers drained."""
     rejected: int = 0
-    unacknowledged: int = 0
+    """Refused by the broker, which a sortie does not send again."""
+    dropped: int = 0
+    """Did not fit the outbox."""
+    in_flight: int = 0
+    """Sent and not answered by the end of the drain: whether the broker has
+    them is not known here."""
+    never_sent: int = 0
+    """Still behind the window at the end of the drain, where a real sortie
+    would go on sending. The broker has never seen them."""
     held_peak: int = 0
     """The most rows one publisher held at once, in flight or waiting."""
     windows_filled: int = 0
@@ -126,11 +139,15 @@ class Counts:
     errors: Counter[str] = field(default_factory=Counter)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Held:
     due: float
     size: int
     row: dict[str, object]
+    sent: bool = False
+    settled: bool = False
+    """Acknowledged or rejected, and counted: one sent again after a
+    reconnect can be answered twice."""
 
 
 def text_pool(seed: int, size: int = 4 << 20) -> str:
@@ -299,8 +316,9 @@ class Publisher:
         while True:
             while len(in_flight) < min(MAX_IN_FLIGHT, len(self._box)):
                 held = self._box[len(in_flight)]
+                held.sent = True
                 sent = await sender.submit(held.row)
-                sent.add_done_callback(lambda done, due=held.due: self._ack(done, due))
+                sent.add_done_callback(lambda done, held=held: self._ack(done, held))
                 in_flight.append(sent)
 
             if not in_flight:
@@ -318,22 +336,32 @@ class Publisher:
             in_flight.popleft()
             self._bytes -= self._box.popleft().size
 
-    def _ack(self, done: asyncio.Future[int | None], due: float) -> None:
-        if done.cancelled():
+    def _ack(self, done: asyncio.Future[int | None], held: Held) -> None:
+        if done.cancelled() or held.settled:
             return
 
         error = done.exception()
         if error is None:
             now = time.monotonic()
-            self._counts.acknowledged += 1
-            self._counts.acknowledged_in_window += now < self._stop
-            self._latencies.append(due)
-            self._latencies.append(now - due)
+            held.settled = True
+            if now < self._stop:
+                self._counts.acknowledged_in_window += 1
+            else:
+                self._counts.acknowledged_late += 1
+
+            self._latencies.append(held.due)
+            self._latencies.append(now - held.due)
         elif isinstance(error, Rejected):
+            held.settled = True
             self._counts.rejected += 1
 
-    def left(self) -> int:
-        return len(self._box)
+    def unsettled(self) -> Counter[str]:
+        """What is left in the outbox, by whether it was ever sent."""
+        return Counter(
+            "in_flight" if held.sent else "never_sent"
+            for held in self._box
+            if not held.settled
+        )
 
 
 async def run(work: Work) -> tuple[Counts, array[float]]:
@@ -363,15 +391,18 @@ async def run(work: Work) -> tuple[Counts, array[float]]:
     await asyncio.gather(*offers)
     late = set(senders)
     if senders:  # none in an idle run
-        left = work.stop + work.drain_s - time.monotonic()
-        _, late = await asyncio.wait(senders, timeout=left)
+        drain = work.stop + work.drain_s - time.monotonic()
+        _, late = await asyncio.wait(senders, timeout=drain)
 
-    counts.unacknowledged = sum(publisher.left() for publisher in publishers)
+    # Copied before the senders are cancelled: closing one can still take acks,
+    # for rows this has just counted as unanswered.
+    left = sum((publisher.unsettled() for publisher in publishers), Counter())
+    ended = replace(counts, errors=Counter(counts.errors), **left), latencies[:]
     for task in late:
         task.cancel()
 
     await asyncio.gather(*senders, return_exceptions=True)
-    return counts, latencies
+    return ended
 
 
 def main() -> None:

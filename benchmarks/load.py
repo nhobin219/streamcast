@@ -1,7 +1,8 @@
 """What N sorties do to the office's broker, and to the roles beside it.
 
     just bench-load --publishers 12 50 100 200
-    just bench-load --publishers 100 --rate 2.6 5.2 10.4 --probes office
+    just bench-load --publishers 100 --rate 2.6 5.2 10.4 --probes on
+    just bench-load --install ../streamcast-0.34.2/.venv    # another release
 
 A real `streamcast serve` and the five maintenance roles, each under
 `streamcast-supervise`, configured as the office runs them and confined to two
@@ -18,9 +19,11 @@ import http.client
 import itertools
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -29,15 +32,27 @@ import time
 from array import array
 from collections import Counter
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
 import s3fs
-from _load_measure import Backlog, Disk, Usage, busy_s, peak_rss_kib, tree, usage
+from _load_keep import Keeper, kept
+from _load_measure import (
+    Backlog,
+    Busy,
+    Disk,
+    Health,
+    Split,
+    Tree,
+    Usage,
+    peak_rss_kib,
+    split,
+    tree,
+)
 from _load_publish import SCHEMA, Traffic, Work
+from _load_record import provenance, session_tag
 
 STREAM = "sortie-logs"
 GROUP = "sortie"
@@ -52,14 +67,18 @@ LIMITS_MIB = {
     "clean": 1024,
     "clean-published": 1024,
 }
-"""The office's container memory limits. Compared against, not enforced: a
-process cannot give itself a cgroup, and one that passes its limit here would
-have been OOM-killed there."""
+"""The office's container memory limits. Printed beside the RSS seen, not
+enforced: a process cannot give itself a cgroup."""
 ROLES = tuple(name for name in LIMITS_MIB if name != "broker")
 
-PROBE_PERIOD_S = {"office": 10, "off": 1_000_000}
-"""The supervisor has no off switch; a period past any run is the same."""
+PROBE_PERIOD_S = {"on": 10, "off": 1_000_000}
+"""The chart's, and none: the supervisor has no off switch, and a period past
+any run is the same."""
 
+LIVEZ_PERIOD_S, LIVEZ_TIMEOUT_S, LIVEZ_THRESHOLD = 10, 5, 3
+"""The kubelet's liveness check of the broker, from the chart's values.yaml."""
+
+BASELINE_S = 10
 ACK_DRAIN_S = 60
 PUBLISH_DRAIN_S = 180
 """What the publish role gets to catch up once the load stops. An unhurried one
@@ -84,15 +103,18 @@ def free_port() -> int:
 
 
 def request(
-    port: int, method: str, path: str, body: object = None, **headers: str
+    port: int,
+    method: str,
+    path: str,
+    body: object = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30,
 ) -> tuple[int, str, Any]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         payload = None if body is None else json.dumps(body)
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-
-        connection.request(method, path, payload, headers)
+        typed = {} if payload is None else {"Content-Type": "application/json"}
+        connection.request(method, path, payload, typed | (headers or {}))
         response = connection.getresponse()
         data = response.read()
         return response.status, response.getheader("ETag") or "", data
@@ -115,34 +137,18 @@ def wait_for(what: str, ready: Callable[[], bool], timeout: float = 90) -> None:
     raise TimeoutError(f"{what} was not ready after {timeout:.0f} s")
 
 
-@contextmanager
-def service(
-    name: str, command: list[str], cpus: set[int], env: dict[str, str], output: Path
-) -> Iterator[subprocess.Popen]:
-    """`command` on `cpus` and in a session of its own, its log in `output`."""
-    pinned = ["taskset", "--cpu-list", ",".join(map(str, sorted(cpus))), *command]
-    with (output / f"{name}.log").open("w") as log:
-        process = subprocess.Popen(
-            pinned, env=env, stdout=log, stderr=log, start_new_session=True
-        )
-
-    try:
-        yield process
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+def pinned(command: list[str], cpus: set[int]) -> list[str]:
+    return ["taskset", "--cpu-list", ",".join(map(str, sorted(cpus))), *command]
 
 
-def environment(work: Path, endpoint: str) -> dict[str, str]:
-    """This process's environment without what would point a child elsewhere."""
+def environment(binaries: Path, endpoint: str) -> dict[str, str]:
+    """This process's environment without what would point a child elsewhere,
+    and with the install under test first on its PATH."""
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("AWS_", "STREAMCAST_", "RUSTFS_"))
+        and key not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")
         and not key.lower().endswith("_proxy")
     }
     # The office's image ships compiled bytecode. Without it a probe costs
@@ -150,7 +156,7 @@ def environment(work: Path, endpoint: str) -> dict[str, str]:
     # the roles' own start leave it compiled.
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     return env | {
-        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}",
+        "PATH": f"{binaries}{os.pathsep}{env['PATH']}",
         "AWS_ACCESS_KEY_ID": KEY,
         "AWS_SECRET_ACCESS_KEY": SECRET,
         "AWS_ENDPOINT_URL": endpoint,
@@ -159,7 +165,8 @@ def environment(work: Path, endpoint: str) -> dict[str, str]:
         "RUSTFS_ACCESS_KEY": KEY,
         "RUSTFS_SECRET_KEY": SECRET,
         "RUSTFS_CONSOLE_ENABLE": "false",
-        "STREAMCAST_CONTROL_TOKEN_FILE": str(work / "token"),
+        # The broker's standard input: see `Keeper.start`.
+        "STREAMCAST_CONTROL_TOKEN_FILE": "/proc/self/fd/0",
     }
 
 
@@ -198,19 +205,21 @@ target_row_group_size = 16777216
 """
 
 
-def provision(port: int, work: Path, env: dict[str, str]) -> None:
+def provision(
+    port: int, work: Path, python: Path, env: dict[str, str], token: str
+) -> None:
     """The stream, as hhr-infra's `provision.py` declares it: created from the
     storage profile, served, and kept for 90 days."""
     path = f"/control/v1/streams/{STREAM}"
-    auth = {"Authorization": f"Bearer {(work / 'token').read_text().strip()}"}
+    auth = {"Authorization": f"Bearer {token}"}
 
-    def put(path: str, body: object, **headers: str) -> None:
-        status, _, data = request(port, "PUT", path, body, **auth, **headers)
+    def put(path: str, body: object, headers: dict[str, str]) -> None:
+        status, _, data = request(port, "PUT", path, body, auth | headers)
         if status not in (200, 202):
             raise RuntimeError(f"PUT {path}: {status} {data!r}")
 
     def record() -> tuple[str, dict]:
-        status, tag, data = request(port, "GET", path, **auth)
+        status, tag, data = request(port, "GET", path, headers=auth)
         if status != 200:
             raise RuntimeError(f"GET {path}: {status} {data!r}")
 
@@ -219,10 +228,10 @@ def provision(port: int, work: Path, env: dict[str, str]) -> None:
     put(
         f"{path}?storage_profile={GROUP}&initialization=create_if_absent",
         {"name": STREAM, "schema": SCHEMA},
-        **{"If-None-Match": "*"},
+        {"If-None-Match": "*"},
     )
     wait_for("the stream", lambda: record()[1]["pending"] is None)
-    put(f"{path}/desired", {"state": "serving"}, **{"If-Match": record()[0]})
+    put(f"{path}/desired", {"state": "serving"}, {"If-Match": record()[0]})
     wait_for("serving", lambda: record()[1]["observed"]["state"] == "serving")
     retain = (
         "import datetime, sys, streamcast;"
@@ -230,11 +239,11 @@ def provision(port: int, work: Path, env: dict[str, str]) -> None:
         " max_age=datetime.timedelta(days=90))"
     )
     subprocess.run(
-        [sys.executable, "-c", retain, STREAM, f"{work}/streams"], env=env, check=True
+        [python, "-P", "-c", retain, STREAM, f"{work}/streams"], env=env, check=True
     )
 
 
-def supervisor(role: str, run: Path, probe_period: int) -> list[str]:
+def supervisor(role: str, run: Path, probe_period: int, python: Path) -> list[str]:
     """One role container's command, as the chart writes it."""
     score = Path("/proc/self/oom_score_adj")
     # Tried in a child: the score cannot be lowered again.
@@ -242,7 +251,7 @@ def supervisor(role: str, run: Path, probe_period: int) -> list[str]:
     start = (
         ["streamcast-supervise"]
         if allowed.returncode == 0
-        else [sys.executable, "-c", UNSCORED]
+        else [str(python), "-P", "-c", UNSCORED]
     )
     return [
         *start,
@@ -255,68 +264,63 @@ def supervisor(role: str, run: Path, probe_period: int) -> list[str]:
 
 
 @dataclass(frozen=True)
-class Answer:
-    at: float
-    livez_s: float
-    end_offset: int
-    published_through: int
-
-
-@dataclass(frozen=True)
 class Office:
     """A running broker and its roles."""
 
     port: int
-    run: Path
-    data: Path
+    keeper: Keeper
     pids: dict[str, int]
     """The broker's own, and each role's supervisor's."""
 
-    def answer(self) -> Answer:
-        """What the broker says of the stream, and how long the kubelet's own
-        question takes it: the two wait on one event loop."""
-        asked = time.monotonic()
-        request(self.port, "GET", "/livez")
-        waited = time.monotonic() - asked
-        stats = json.loads(request(self.port, "GET", "/stats")[2])["streams"][0]
-        through = stats["published_through"] or 0
-        return Answer(time.monotonic(), waited, stats["end_offset"], through)
+    def livez(self, timeout: float) -> int:
+        return request(self.port, "GET", "/livez", timeout=timeout)[0]
 
     def supervised(self, role: str) -> dict:
-        return json.loads((self.run / f"{role}-{GROUP}.supervise.json").read_text())
+        name = f"{role}-{GROUP}.supervise.json"
+        return json.loads((self.keeper.run / name).read_text())
 
     def status(self, role: str) -> dict:
-        return json.loads((self.run / "status" / f"{role}.{GROUP}.json").read_text())
+        name = f"{role}.{GROUP}.json"
+        return json.loads((self.keeper.run / "status" / name).read_text())
 
 
-def run_directory(work: Path) -> tempfile.TemporaryDirectory:
-    """Where the broker and the roles meet. Memory where there is some, as in
-    the chart: the supervisors rewrite their status five times a second."""
-    try:
-        return tempfile.TemporaryDirectory("-load", dir="/dev/shm")
-    except OSError:  # none, or a sandbox that keeps it from us
-        return tempfile.TemporaryDirectory("-load", dir=work)
+@dataclass(frozen=True)
+class Rig:
+    """What every run of one session shares."""
+
+    rustfs: str
+    binaries: Path
+    """The `bin` of the environment whose broker and roles are measured."""
+    broker: set[int]
+    load: set[int]
+    data: Path | None
+
+    @property
+    def python(self) -> Path:
+        return self.binaries / "python"
 
 
 @contextmanager
-def office(
-    rustfs: str, probes: str, broker: set[int], load: set[int], data: Path, out: Path
-) -> Iterator[Office]:
-    with ExitStack() as stack:
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory("-load", dir=data)))
-        run = Path(stack.enter_context(run_directory(work)))
+def office(rig: Rig, probes: str, out: Path) -> Iterator[Office]:
+    with kept(rig.data) as keeper:
+        work, run = keeper.work, keeper.run
         port, s3_port = free_port(), free_port()
         endpoint = f"http://127.0.0.1:{s3_port}"
-        env = environment(work, endpoint)
+        env = environment(rig.binaries, endpoint)
         config = out / "broker.toml"
         config.write_text(broker_toml(work, run, port))
         (work / "objects").mkdir()
+        # Held here and piped to the broker, so it is never in a file.
+        token = secrets.token_urlsafe(32)
 
-        def start(name: str, command: list[str], cpus: set[int]) -> int:
-            return stack.enter_context(service(name, command, cpus, env, out)).pid
+        def start(
+            name: str, command: list[str], cpus: set[int], secret: str | None = None
+        ) -> int:
+            log = out / f"{name}.log"
+            return keeper.start(name, pinned(command, cpus), env, log, secret=secret)
 
         address = f"127.0.0.1:{s3_port}"
-        start("rustfs", [rustfs, "--address", address, f"{work}/objects"], load)
+        start("rustfs", [rig.rustfs, "--address", address, f"{work}/objects"], rig.load)
         # Any answer means it listens: an anonymous request is refused.
         wait_for("RustFS", lambda: request(s3_port, "GET", "/")[0] < 500)
         s3fs.S3FileSystem(
@@ -325,22 +329,22 @@ def office(
             client_kwargs={"endpoint_url": endpoint, "region_name": "us-east-1"},
             config_kwargs={"proxies": {}},
         ).mkdir(BUCKET)
-        for command in (
-            ["token-file", "create", f"{work}/token"],
-            ["init-registry", "--config", str(config)],
-        ):
-            streamcast = Path(sys.executable).with_name("streamcast")
-            subprocess.run([streamcast, *command], env=env, check=True)
-
+        streamcast = rig.binaries / "streamcast"
+        subprocess.run(
+            [streamcast, "init-registry", "--config", str(config)],
+            env=env,
+            input=token.encode(),
+            check=True,
+        )
         serve = ["streamcast", "serve", "--config", str(config)]
-        pids = {"broker": start("broker", serve, broker)}
+        pids = {"broker": start("broker", serve, rig.broker, token)}
         wait_for("the broker", lambda: request(port, "GET", "/readyz")[0] == 200)
-        provision(port, work, env)
+        provision(port, work, rig.python, env, token)
         for role in ROLES:
-            command = supervisor(role, run, PROBE_PERIOD_S[probes])
-            pids[role] = start(role, command, broker)
+            command = supervisor(role, run, PROBE_PERIOD_S[probes], rig.python)
+            pids[role] = start(role, command, rig.broker)
 
-        running = Office(port, run, work, pids)
+        running = Office(port, keeper, pids)
         wait_for(
             "every role's first pass",
             lambda: all(running.status(role).get("last_pass") for role in ROLES),
@@ -354,7 +358,8 @@ def office(
 @dataclass
 class Role:
     peak_mib: float = 0.0
-    """The most its container held: every process in it, a probe included."""
+    """The most RSS seen in its container: a sum over its processes, a probe
+    included, or its role's own high-water mark if that is higher."""
     peak_anon_mib: float = 0.0
     worst_pass_age_s: float = 0.0
     end_pass_age_s: float = 0.0
@@ -368,78 +373,71 @@ class Sample:
     """Everything read at one moment, for the differences between two."""
 
     at: float
-    confined_s: float
-    load_s: float
+    confined: Busy
+    load: Busy
     disk: Disk
-    trees: dict[str, Usage]
-    """By container: the broker's, and each role's with its supervisor."""
-    roles: dict[str, Usage]
-    """Each role's own process, without its supervisor and its probes."""
+    trees: dict[str, Tree]
+    """By container: the broker's, and each role's under its supervisor."""
+    roles: dict[str, int | None]
+    """The pid each supervisor gave for its role."""
+    backlog: Backlog | None
+    """None when the log could not be read: a gap, and never a zero."""
 
 
 class Watch:
     """One run's readings: a sample a second, and the peaks across them."""
 
-    def __init__(
-        self,
-        office: Office,
-        broker: set[int],
-        load: set[int],
-        series: IO[str],
-        asking: ThreadPoolExecutor,
-    ) -> None:
+    def __init__(self, office: Office, rig: Rig, series: IO[str]) -> None:
         self._office = office
-        self._asking = asking
-        self._asked: Future[Answer] | None = None
         self._series = series
-        self._cpus = broker, load
+        self._rig = rig
         self.samples: list[Sample] = []
         self.containers = {name: Role() for name in LIMITS_MIB}
-        self.unpublished_s: list[float] = []
-        self.unpublished_rows = 0
-        self.unanswered = 0
-        """Questions the broker refused, or left for 30 s."""
-        self.livez_s = 0.0
         self.disk_mib = 0.0
-        self.backlogs: list[Backlog] = []
-        self._frontier: list[tuple[float, int]] = []
-        self._database = next(office.data.glob("streams/**/buffer.db"))
+        self._database = next(office.keeper.work.glob("streams/**/buffer.db"))
 
     def sample(self) -> None:
         office = self._office
         now = time.monotonic()
-        trees = {name: tree(pid) for name, pid in office.pids.items()}
-        roles: dict[str, Usage] = {}
+        roles = {name: self._role(name, self.containers[name]) for name in ROLES}
+        # A container whose process is gone reads as empty; the keeper is about
+        # to end the run for it.
+        trees = {name: tree(pid) or Tree(Usage()) for name, pid in office.pids.items()}
         for name, container in self.containers.items():
-            pid = office.pids[name]
-            if name != "broker":
-                pid = self._role(name, container) or 0
-                roles[name] = usage(pid)
-
-            peak = max(trees[name].rss_kib, peak_rss_kib(pid)) / 1024
+            main = office.pids[name] if name == "broker" else roles[name]
+            peak = max(trees[name].rss_kib, peak_rss_kib(main or 0)) / 1024
             container.peak_mib = max(container.peak_mib, peak)
             anon = trees[name].anon_kib / 1024
             container.peak_anon_mib = max(container.peak_anon_mib, anon)
 
-        broker, load = self._cpus
-        self.samples.append(
-            Sample(
-                now, busy_s(broker), busy_s(load), Disk.under(office.data), trees, roles
-            )
+        try:
+            backlog = Backlog.read(self._database)
+        except sqlite3.OperationalError:  # locked past the driver's five seconds
+            backlog = None
+
+        sample = Sample(
+            now,
+            Busy.on(self._rig.broker),
+            Busy.on(self._rig.load),
+            Disk.under(office.keeper.work),
+            trees,
+            roles,
+            backlog,
         )
-        self._published()
-        self.backlogs.append(Backlog.read(self._database))
-        held = held_mib(office.data / "streams")
+        self.samples.append(sample)
+        held = held_mib(office.keeper.work / "streams")
         self.disk_mib = max(self.disk_mib, held)
         line = {
             "at": now - self.samples[0].at,
-            "confined_s": self.samples[-1].confined_s - self.samples[0].confined_s,
-            "unpublished_rows": self.unpublished_rows,
-            "unpublished_s": self.unpublished_s[-1] if self.unpublished_s else None,
+            "confined_s": sample.confined.total - self.samples[0].confined.total,
             "streams_mib": held,
-            "backlog": asdict(self.backlogs[-1]),
-            "containers": {name: asdict(use) for name, use in trees.items()},
-        }
+            "backlog": backlog and asdict(backlog),
+            "containers": {
+                name: {"cpu_s": t.cpu_s, "write_bytes": t.write_bytes,
+                       "rss_kib": t.rss_kib, "anon_kib": t.anon_kib}
+                for name, t in trees.items()
+            },
+        }  # fmt: skip
         self._series.write(json.dumps(line) + "\n")
 
     def _role(self, name: str, role: Role) -> int | None:
@@ -461,31 +459,9 @@ class Watch:
 
         return supervised["pid"]
 
-    def _published(self) -> None:
-        # Asked on a thread: a saturated broker takes seconds to answer, and
-        # the samples must not wait with it.
-        asked = self._asked
-        if asked is not None and not asked.done():
-            return
-
-        self._asked = self._asking.submit(self._office.answer)
-        if asked is None:
-            return
-
-        if isinstance(asked.exception(), (OSError, http.client.HTTPException)):
-            self.unanswered += 1
-            return
-
-        answer = asked.result()
-        end, through = answer.end_offset, answer.published_through
-        self.livez_s = max(self.livez_s, answer.livez_s)
-        if not self._frontier or end > self._frontier[-1][1]:
-            self._frontier.append((answer.at, end))
-
-        # When the oldest row still unpublished was first seen, to a second.
-        waiting = [at for at, offset in self._frontier if offset > through + 1]
-        self.unpublished_s.append(answer.at - waiting[0] if waiting else 0.0)
-        self.unpublished_rows = end - 1 - through
+    def published(self) -> bool:
+        backlog = self.samples[-1].backlog
+        return backlog is not None and backlog.unpublished_rows == 0
 
 
 def held_mib(directory: Path) -> float:
@@ -505,40 +481,113 @@ def refusals(log: Path) -> Counter[str]:
     return Counter({word: text.count(f": {word}") for word in ("skipped", "retrying")})
 
 
-def window(watch: Watch, first: int, last: int) -> dict:
-    """What the machine did between two samples, per second."""
-    before, after = watch.samples[first], watch.samples[last]
+def cpu(first: Sample, last: Sample) -> dict[str, Any]:
+    """Where the confined CPUs' time went between two samples, in vCPU.
+
+    `broker`, `roles`, `supervisors`, `probes` and `other` add up to `total`,
+    which is whatever the machine ran on those CPUs. `other` is the rest of it:
+    nothing below the keeper, so the kernel's own threads, other tenants of the
+    machine, and the error of a `/proc/stat` counted in whole clock ticks.
+    `roles` and `probes` are None after a restart; see `Split`."""
+    span = last.at - first.at
+    broker = last.trees["broker"].cpu_s - first.trees["broker"].cpu_s
+    containers = {
+        name: split(
+            (first.trees[name], first.roles[name]), (last.trees[name], last.roles[name])
+        )
+        for name in ROLES
+    }
+    containers["broker"] = Split(broker, broker, 0.0, 0.0)
+
+    def total(part: str) -> float | None:
+        parts = [getattr(containers[name], part) for name in ROLES]
+        return None if None in parts else sum(parts) / span
+
+    confined = last.confined.since(first.confined, span)
+    whole = sum(container.whole for container in containers.values()) / span
+    return {
+        "total": confined["total"],
+        "broker": broker / span,
+        "roles": total("role"),
+        "supervisors": total("supervisor"),
+        "probes": total("probes"),
+        "other": confined["total"] - whole,
+        "modes": confined,
+        "containers": {
+            name: {
+                part: None if seconds is None else seconds / span
+                for part, seconds in asdict(container).items()
+            }
+            for name, container in containers.items()
+        },
+    }
+
+
+def backlog_report(samples: list[Sample], stopped: int) -> dict:
+    """Each role's work, over every sample that could be read.
+
+    `longest_due_s` is the longest that some was due without a break. A role
+    that keeps up empties its queue within a pass or two."""
+    read = [(sample.at, sample.backlog) for sample in samples if sample.backlog]
+    if not read:
+        return {"samples": len(samples), "missed": len(samples)}
+
+    at_stop = samples[stopped].backlog
+    longest = dict.fromkeys(read[0][1].due, 0.0)
+    since: dict[str, float] = {}
+    for at, backlog in read:
+        for name, due in backlog.due.items():
+            if not due:
+                since.pop(name, None)
+                continue
+
+            longest[name] = max(longest[name], at - since.setdefault(name, at))
+
+    loaded = [s.backlog for s in samples[: stopped + 1] if s.backlog]
+    return {
+        "samples": len(samples),
+        "missed": len(samples) - len(read),
+        "worst_unpublished_s": max(
+            (backlog.oldest_unpublished_s for backlog in loaded), default=None
+        ),
+        "due": {
+            name: {
+                "worst": max(backlog.due[name] for _, backlog in read),
+                "at_stop": None if at_stop is None else at_stop.due[name],
+                "at_end": read[-1][1].due[name],
+                "longest_due_s": longest[name],
+            }
+            for name in longest
+        },
+        "kept_at_end": read[-1][1].kept,
+    }
+
+
+def window(watch: Watch, last: int, rig: Rig) -> dict:
+    """What the machine did from the first sample to `last`, per second."""
+    before, after = watch.samples[0], watch.samples[last]
     span = after.at - before.at
-    pairs = itertools.pairwise(watch.samples[first : last + 1])
-    busy = [(b.confined_s - a.confined_s) / (b.at - a.at) for a, b in pairs]
+    pairs = itertools.pairwise(watch.samples[: last + 1])
+    busy = [(b.confined.total - a.confined.total) / (b.at - a.at) for a, b in pairs]
+    spent = cpu(before, after)
     containers: dict[str, Any] = {}
     for name, container in watch.containers.items():
-        whole = after.trees[name].cpu_s - before.trees[name].cpu_s
         written = after.trees[name].write_bytes - before.trees[name].write_bytes
-        # A role's supervisor, and the probes it has run.
-        beside = 0.0
-        if name != "broker":
-            own = after.roles[name].cpu_s - before.roles[name].cpu_s
-            # A role that restarted took its first life's CPU to its supervisor.
-            beside = 0.0 if container.restarts else whole - own
-
         containers[name] = {
-            "vcpu": (whole - beside) / span,
-            "probe_vcpu": beside / span,
+            "vcpu": spent["containers"][name],
             "write_mib_s": written / span / 2**20,
             "limit_mib": LIMITS_MIB[name],
             **asdict(container),
             "errors": sorted(container.errors),
         }
 
+    full = 0.95 * len(rig.broker)
     return {
         "seconds": span,
-        "confined_vcpu": (after.confined_s - before.confined_s) / span,
+        "vcpu": {name: part for name, part in spent.items() if name != "containers"},
         "confined_vcpu_p95": statistics.quantiles(busy, n=20)[-1],
-        "seconds_saturated": sum(share > 1.9 for share in busy) / len(busy),
-        "load_vcpu": (after.load_s - before.load_s) / span,
-        "unanswered": watch.unanswered,
-        "livez_worst_s": watch.livez_s,
+        "seconds_saturated": sum(share > full for share in busy) / len(busy),
+        "load_vcpu": after.load.since(before.load, span)["total"],
         "streams_peak_mib": watch.disk_mib,
         "write_mib_s": sum(c["write_mib_s"] for c in containers.values()),
         "device_write_mib_s": (after.disk.bytes - before.disk.bytes) / span / 2**20,
@@ -551,6 +600,17 @@ def percentile(ordered: list[float], share: float) -> float | None:
     return (
         ordered[min(len(ordered) - 1, int(len(ordered) * share))] if ordered else None
     )
+
+
+SETTLED = (
+    "acknowledged_in_window",
+    "acknowledged_late",
+    "rejected",
+    "dropped",
+    "in_flight",
+    "never_sent",
+)
+"""Where an offered row can end; see `Counts`."""
 
 
 def traffic_report(outputs: list[Path], traffic: Traffic, seconds: float) -> dict:
@@ -577,8 +637,11 @@ def traffic_report(outputs: list[Path], traffic: Traffic, seconds: float) -> dic
         "nominal_rows_s": traffic.publishers * traffic.rate,
         "offered_rows_s": total["offered"] / seconds,
         "acknowledged_rows_s": total["acknowledged_in_window"] / seconds,
+        "unaccounted": total["offered"] - sum(total[name] for name in SETTLED),
         "row_bytes": total["offered_bytes"] / max(1, total["offered"]),
-        "ack_ms": {
+        # Of acknowledged rows alone, each from when it was due to its callback:
+        # the wait behind the window counts, and so do the acks of the drain.
+        "ack_s": {
             "p50": percentile(waits, 0.5),
             "p99": percentile(waits, 0.99),
             "max": waits[-1] if waits else None,
@@ -593,22 +656,17 @@ def traffic_report(outputs: list[Path], traffic: Traffic, seconds: float) -> dic
 
 
 def measure(
-    running: Office,
-    traffic: Traffic,
-    seconds: float,
-    broker: set[int],
-    load: set[int],
-    out: Path,
+    running: Office, traffic: Traffic, seconds: float, rig: Rig, out: Path
 ) -> dict:
     # Long enough for the workers to build their text and connect.
     start = time.monotonic() + 15
     stop = start + seconds
-    outputs = [out / f"publishers-{first}.json" for first in range(len(load))]
-    with ExitStack() as stack:
-        series = stack.enter_context((out / "samples.jsonl").open("w"))
-        asking = stack.enter_context(ThreadPoolExecutor(1))
-        watch = Watch(running, broker, load, series, asking)
-        workers = []
+    outputs = [out / f"publishers-{first}.json" for first in range(len(rig.load))]
+    kubelet = Health(running.livez, period_s=LIVEZ_PERIOD_S, timeout_s=LIVEZ_TIMEOUT_S)
+    # Asked more often and waited for longer, for how slow it gets.
+    patient = Health(running.livez, period_s=1, timeout_s=30)
+    with (out / "samples.jsonl").open("w") as series:
+        watch = Watch(running, rig, series)
         for first, output in enumerate(outputs):
             share = Work(
                 uri=f"ws://127.0.0.1:{running.port}/{STREAM}",
@@ -621,16 +679,20 @@ def measure(
                 output=str(output),
             )
             script = str(Path(__file__).with_name("_load_publish.py"))
-            command = [sys.executable, script, json.dumps(asdict(share))]
-            name = f"publishers-{first}"
-            workers.append(
-                stack.enter_context(service(name, command, load, dict(os.environ), out))
+            running.keeper.start(
+                output.stem,
+                pinned([sys.executable, script, json.dumps(asdict(share))], rig.load),
+                dict(os.environ),
+                out / f"{output.stem}.log",
+                finishes=True,
             )
 
-        def until(moment: float, done: Callable[[], bool] = lambda: False) -> None:
-            while (now := time.monotonic()) < moment and not done():
-                if running_out := [w.returncode for w in workers if w.poll()]:
-                    raise RuntimeError(f"a publisher process exited {running_out}")
+        def until(
+            moment: float, done: Callable[[set[str]], bool] = lambda _: False
+        ) -> None:
+            while (now := time.monotonic()) < moment:
+                if done(running.keeper.finished()):
+                    return
 
                 time.sleep(min(1.0, moment - now))
                 watch.sample()
@@ -639,63 +701,79 @@ def measure(
         os.sync()
         time.sleep(start - time.monotonic())
         watch.sample()
-        until(stop)
-        loaded = len(watch.samples) - 1
-        lag = max(watch.unpublished_s, default=0.0)
-        backlog = watch.backlogs[-1]
-        until(stop + ACK_DRAIN_S + 10, lambda: all(w.poll() == 0 for w in workers))
-        until(stop + PUBLISH_DRAIN_S, lambda: watch.unpublished_rows == 0)
+        with kubelet.asking(), patient.asking():
+            until(stop)
+            loaded = len(watch.samples) - 1
+            until(stop + ACK_DRAIN_S + 10, lambda done: len(done) == len(outputs))
+            until(stop + PUBLISH_DRAIN_S, lambda _: watch.published())
 
-    drained = watch.samples[-1].at - stop
     return {
         **traffic_report(outputs, traffic, seconds),
-        **window(watch, 0, loaded),
+        **window(watch, loaded, rig),
+        "livez": {"kubelet": kubelet.report(), "patient": patient.report()},
         "publish": {
-            "worst_unpublished_s": lag,
-            "caught_up": watch.unpublished_rows == 0,
-            "caught_up_after_s": drained,
-            "rows_left": watch.unpublished_rows,
+            "caught_up": watch.published(),
+            "caught_up_after_s": watch.samples[-1].at - stop,
         },
+        "backlog": backlog_report(watch.samples, loaded),
         "passes_refused": {r: refusals(out / f"{r}.log") for r in ROLES},
-        "backlog_at_stop": asdict(backlog),
-        "backlog_worst": {
-            name: max(getattr(b, name) for b in watch.backlogs)
-            for name in asdict(backlog)
-        },
-        "backlog_at_end": asdict(watch.backlogs[-1]),
     }
 
 
 # -- the report --------------------------------------------------------------------
 
+
+def shown(value: float | None, digits: int = 2) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def livez_failures(result: dict) -> str:
+    kubelet = result["livez"]["kubelet"]
+    return f"{kubelet['failures']} of {kubelet['checks']}, {kubelet['longest_run']}"
+
+
+def lag(result: dict) -> str:
+    """The oldest unpublished row, with the samples that could not be read."""
+    backlog = result["backlog"]
+    missed = f" ({backlog['missed']} missed)" if backlog["missed"] else ""
+    return shown(backlog.get("worst_unpublished_s"), 0) + missed
+
+
 COLUMNS = (
     ("publishers", lambda r: r["traffic"]["publishers"]),
-    ("probes", lambda r: r["probes"]),
+    ("rows/s each", lambda r: f"{r['traffic']['rate']:g}"),
+    ("probes", lambda r: r["label"]),
     ("offered rows/s", lambda r: f"{r['offered_rows_s']:.0f}"),
     ("acked rows/s", lambda r: f"{r['acknowledged_rows_s']:.0f}"),
     (
-        "ack ms p50 / p99 / max",
+        "ack ms p50 / p99 / max, acked rows",
         lambda r: " / ".join(
-            "–" if r["ack_ms"][k] is None else f"{r['ack_ms'][k] * 1000:.0f}"
+            "–" if r["ack_s"][k] is None else f"{r['ack_s'][k] * 1000:.0f}"
             for k in ("p50", "p99", "max")
         ),
     ),
-    ("dropped / unacked / disconnects", lambda r: " / ".join(
-        str(n) for n in (
-            r["rows"]["dropped"], r["rows"]["unacknowledged"], sum(r["errors"].values())
-        )
-    )),
-    ("vCPU of 2", lambda r: f"{r['confined_vcpu']:.2f}"),
-    ("broker", lambda r: f"{r['containers']['broker']['vcpu']:.2f}"),
-    ("roles", lambda r: f"{sum(r['containers'][n]['vcpu'] for n in ROLES):.2f}"),
-    ("probes + supervisors", lambda r: f"{sum(r['containers'][n]['probe_vcpu'] for n in ROLES):.2f}"),
-    ("s at full CPU", lambda r: f"{r['seconds_saturated']:.0%}"),
-    ("slowest /livez s", lambda r: f"{r['livez_worst_s']:.1f}"),
-    ("oldest unpublished s", lambda r: f"{r['publish']['worst_unpublished_s']:.0f}"),
+    ("acked late", lambda r: r["rows"]["acknowledged_late"]),
+    ("in flight", lambda r: r["rows"]["in_flight"]),
+    ("never sent", lambda r: r["rows"]["never_sent"]),
+    ("rejected", lambda r: r["rows"]["rejected"]),
+    ("dropped", lambda r: r["rows"]["dropped"]),
+    ("disconnects", lambda r: sum(r["errors"].values())),
+    ("vCPU of 2, whole cores", lambda r: shown(r["vcpu"]["total"])),
+    *(
+        (name, lambda r, name=name: shown(r["vcpu"][name]))
+        for name in ("broker", "roles", "supervisors", "probes", "other")
+    ),
+    ("time at full CPU", lambda r: f"{r['seconds_saturated']:.0%}"),
+    ("slowest /livez s", lambda r: f"{r['livez']['patient']['slowest_s']:.1f}"),
+    (
+        f"kubelet checks failed, longest run (restarts at {LIVEZ_THRESHOLD})",
+        livez_failures,
+    ),
+    ("oldest unpublished s, sampled", lag),
     ("write MiB/s", lambda r: f"{r['write_mib_s']:.1f}"),
     ("device writes/s", lambda r: f"{r['device_writes_s']:.0f}"),
     ("driver vCPU", lambda r: f"{r['load_vcpu']:.2f}"),
-)  # fmt: skip
+)
 
 
 def row(result: dict | None = None) -> str:
@@ -705,14 +783,31 @@ def row(result: dict | None = None) -> str:
 
 def containers_table(result: dict) -> str:
     lines = [
-        "| container | vCPU | probe + supervisor | peak RSS MiB | peak anon | limit | worst pass age s | restarts | errors |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| container | role vCPU | supervisor | probes | all of it | sampled peak RSS sum MiB | anon | limit | worst pass age s | restarts | errors |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, c in result["containers"].items():
+        used = c["vcpu"]
         lines.append(
-            f"| {name} | {c['vcpu']:.3f} | {c['probe_vcpu']:.3f} |"
+            f"| {name} | {shown(used['role'], 3)} | {shown(used['supervisor'], 3)} |"
+            f" {shown(used['probes'], 3)} | {shown(used['whole'], 3)} |"
             f" {c['peak_mib']:.0f} | {c['peak_anon_mib']:.0f} | {c['limit_mib']} |"
             f" {c['worst_pass_age_s']:.0f} | {c['restarts']} | {len(c['errors'])} |"
+        )
+
+    return "\n".join(lines)
+
+
+def backlog_table(result: dict) -> str:
+    lines = [
+        "| work due to | worst | at the stop | at the end | longest without a break s |",
+        "|---|---|---|---|---|",
+    ]
+    for name, due in result["backlog"].get("due", {}).items():
+        at_stop = "missed" if due["at_stop"] is None else due["at_stop"]
+        lines.append(
+            f"| {name} | {due['worst']} | {at_stop} | {due['at_end']} |"
+            f" {due['longest_due_s']:.0f} |"
         )
 
     return "\n".join(lines)
@@ -737,23 +832,49 @@ def main() -> None:
     parser.add_argument("--broker-cpus", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--load-cpus", type=int, nargs="+", default=[2, 3])
     parser.add_argument("--rustfs", default="rustfs", help="the RustFS binary")
+    parser.add_argument(
+        "--install",
+        type=Path,
+        default=Path(sys.prefix),
+        help="the virtualenv whose broker and roles run; this one by default",
+    )
     parser.add_argument("--data", type=Path, help="where the logs go; a real disk")
     parser.add_argument("--output", type=Path, help="keeps each run's logs and JSON")
+    parser.add_argument(
+        "--session", default=session_tag(), help="marks runs made to be compared"
+    )
     args = parser.parse_args()
     broker, load = set(args.broker_cpus), set(args.load_cpus)
+    if len(broker) != 2:
+        parser.error("--broker-cpus takes two: every table is of the office's 2 vCPUs")
+
     if broker & load or not broker | load <= os.sched_getaffinity(0):
         parser.error("--broker-cpus and --load-cpus must be disjoint CPUs you have")
 
     if not (rustfs := shutil.which(args.rustfs)):
         parser.error(f"no RustFS binary at {args.rustfs}; benchmarks/README.md has one")
 
+    binaries = args.install.resolve() / "bin"
+    if not (binaries / "streamcast-supervise").exists():
+        parser.error(f"no streamcast installed in {args.install}")
+
     if args.body_mean < args.body_median:
         parser.error("--body-mean cannot be below --body-median")
 
     os.sched_setaffinity(0, load)
-    # A SIGTERM unwinds the context managers, so it leaves nothing running.
+    # A SIGTERM unwinds the context managers, so it stops the services in order.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    kept = args.output or Path(tempfile.mkdtemp("-bench-load"))
+    rig = Rig(rustfs, binaries, broker, load, args.data and args.data.resolve())
+    made = provenance(
+        session=args.session,
+        python=rig.python,
+        env=environment(binaries, ""),
+        rustfs=rustfs,
+        broker=broker,
+        load=load,
+    )
+    version = made["installed"]["streamcast"]
+    output = args.output or Path(tempfile.mkdtemp("-bench-load"))
     results = []
     for publishers, rate, probes in itertools.product(
         args.publishers, args.rate, args.probes
@@ -761,13 +882,20 @@ def main() -> None:
         traffic = Traffic(
             publishers, rate, args.burst, args.body_median, args.body_mean, args.seed
         )
-        out = kept / f"{publishers}-{rate:g}-{probes}"
+        out = output / f"{publishers}-{rate:g}-{version}-{probes}"
         out.mkdir(parents=True)
-        with office(rustfs, probes, broker, load, args.data, out) as running:
-            result = {
+        # What those CPUs were doing before any of this ran on them.
+        idle = Busy.on(broker)
+        time.sleep(BASELINE_S)
+        baseline = Busy.on(broker).since(idle, BASELINE_S)
+        with office(rig, probes, out) as running:
+            result: dict[str, Any] = {
+                "provenance": made,
                 "traffic": asdict(traffic),
                 "probes": probes,
-                **measure(running, traffic, args.seconds, broker, load, out),
+                "label": f"{version}'s" if probes == "on" else f"off, {version}",
+                "baseline_vcpu": baseline,
+                **measure(running, traffic, args.seconds, rig, out),
             }
 
         (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -779,10 +907,10 @@ def main() -> None:
 
     for result in results:
         print(f"\n{result['traffic']['publishers']} publishers at "
-              f"{result['traffic']['rate']:g} rows/s, probes {result['probes']}\n")  # fmt: skip
-        print(containers_table(result))
+              f"{result['traffic']['rate']:g} rows/s, probes {result['label']}\n")  # fmt: skip
+        print(containers_table(result), backlog_table(result), sep="\n\n")
 
-    print(f"\nEach run's logs and result.json: {kept}")
+    print(f"\nEach run's logs and result.json: {output}")
 
 
 if __name__ == "__main__":

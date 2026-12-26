@@ -177,9 +177,9 @@ bench-snapshot *args:
 bench-deflate *args:
     uv run python benchmarks/deflate.py {{args}}
 
-# What N sorties do to the office's broker and its five roles on two CPUs, with
-# the roles' probes and without. Linux, four CPUs and a RustFS binary, which
-# benchmarks/README.md says how to get; seven minutes a run.
+# What N sorties do to a broker and its five roles, set up as the office's are,
+# on two CPUs, with the roles' probes and without. Linux, four CPUs and a RustFS
+# binary, which benchmarks/README.md says how to get; seven minutes a run.
 bench-load *args:
     uv run python benchmarks/load.py {{args}}
 
