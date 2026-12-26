@@ -477,7 +477,7 @@ server closes:
 | `seal` | `seal()`, and `seal(flush=True)` once per `flush_every` | 0.25 s |
 | `compact` | `compact()` | 10 s |
 | `publish` | `publish()`, and `publish(flush=True)` once per `flush_every` | 10 s |
-| `clean` | `evict()`, `reclaim("buffer")`, `reclaim("staging")`, `sweep("staging")` | 10 s |
+| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("buffer")` once nearly all of it is free, `reclaim("staging")`, `sweep("staging")` | 10 s |
 | `clean-published` | `reclaim("published")`, `sweep("published")` | 60 s |
 
 A step gets its own process when it is heavy on CPU or the network, so a minute-long push
@@ -578,6 +578,18 @@ can grow the buffer without bound. `staging_max_bytes` limits staging, and
 `max_inbound` limits queued writes; neither caps retained buffer rows. The cleaner
 evicts buffer rows before staging so the files proving publication remain
 available, then reclaims SQLite free pages; that reclaim can block appends.
+
+Both steps on the buffer hold SQLite's one write lock, so the cleaner keeps each
+hold short. It deletes published rows about 2 MiB and at most 1,000 rows at a time,
+and waits as long as each delete took before the next. It vacuums only when at least
+95% of `buffer.db` is free, or the log's own `vacuum_free_ratio`
+(`Storage.config`, or `[storage_profiles.NAME.config]`) when that is set; `1.0`
+never vacuums. SQLite reuses freed pages before it grows the file, so between
+vacuums `buffer.db` stays at the most the buffer has held at once: the 85 seconds
+of arrivals above, or the whole backlog of a publication outage, until publication
+catches up and the vacuum returns it. Lower the ratio for a log with WAL
+replication if restore time matters more than append latency, because a restore
+downloads the free pages too.
 
 The published table is what a catch-up, a snapshot and a `Live` view read, so this is also
 their freshness: a `Live` view holds every row not yet published in memory, up to

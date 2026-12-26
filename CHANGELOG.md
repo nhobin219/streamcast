@@ -7,6 +7,28 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Fixed
+
+- The `clean` role no longer stops every publisher of a busy stream for seconds
+  at a time (AGE-61). Each pass deleted a minute of published rows from
+  `buffer.db` in one statement and then vacuumed the file, both under SQLite's
+  one write lock. It now deletes about 2 MiB (at most 1,000 rows) at a time,
+  waiting as long as each delete took before the next, and vacuums only once 95%
+  of the file is free, or the log's `vacuum_free_ratio` when that is set. At
+  1,556 rows/s from 100 publishers on 2 CPUs, on one machine in one session, the
+  longest stop fell from 2.9 s to 0.10 s and ack p99 from 3,379 ms to 107 ms; at
+  1,040 rows/s, from 3.9 s to 0.13 s and from 2,378 ms to 50 ms.
+
+### Changed
+
+- `buffer.db` keeps the size of the most it has held at once instead of
+  shrinking every minute, because SQLite reuses the pages a delete frees. The
+  vacuum still returns the space a publication outage took once publication has
+  caught up. Its write-ahead log is smaller: 8 to 10 MiB at most in the runs
+  above, from 309 to 492 MiB.
+
 ## 0.34.3 — 2026-12-25
 
 ### Changed
