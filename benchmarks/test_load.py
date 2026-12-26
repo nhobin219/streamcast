@@ -426,6 +426,8 @@ def test_a_killed_owner_leaves_no_process_and_no_file(tmp_path, killed):
         ) as process,
         ExitStack() as pidfds,
     ):
+        # Popen waits on exit, and a driver that never reports would never end.
+        pidfds.callback(process.kill)
         assert process.stdout is not None
         *pids, work = process.stdout.readline().split()
         pids = dict(
