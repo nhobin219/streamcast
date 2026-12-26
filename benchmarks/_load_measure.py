@@ -18,11 +18,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from _load_keep import children
-from litelink import LogConfig
-from litelink._maintenance import merges, stable_prefix, stretches
-from litelink._table import DataFile
-
-from streamcast._maintain import _PUBLISH_FLUSH_LAG, FLUSH_EVERY
 
 PROC = Path("/proc")
 TICKS = os.sysconf("SC_CLK_TCK")
@@ -229,24 +224,15 @@ class Disk:
 
 
 @dataclass(frozen=True)
-class Backlog:
-    """What each role has to do, as of one read of the log's own bookkeeping.
-
-    `due` is work waiting for a role, so a figure that stays up is a role
-    falling behind. For `publish` that is what a pass without `flush` would
-    take now, and what was written before the last flush, which a flushed pass
-    should have taken. `kept` is what waits for a later flush, for its
-    file to be finished or for a grace period to end: the design holds it back,
-    and its growth says nothing about any role."""
+class Unpublished:
+    """Rows above the published watermark, as of one read."""
 
     unpublished_rows: int
     oldest_unpublished_s: float
     """Since the broker stamped it, on taking it; 0 when all are published."""
-    due: dict[str, int]
-    kept: dict[str, int]
 
     @classmethod
-    def read(cls, database: Path, now: float | None = None) -> Backlog:
+    def read(cls, database: Path, now: float | None = None) -> Unpublished:
         now = time.time() if now is None else now
         # Never through litelink: its open path recovers, which writes. One
         # transaction, so the watermark and what it is compared with agree.
@@ -263,116 +249,11 @@ class Backlog:
                 " ORDER BY litelink_offset LIMIT 1",
                 (through,),
             ).fetchone()
-            first = db.execute("SELECT min(litelink_offset) FROM buffer").fetchone()[0]
-            (unsealed,) = db.execute(
-                "SELECT count(*) FROM extent"
-                " WHERE end_offset IS NOT NULL AND rel_path IS NULL"
-            ).fetchone()
-            # An evicted file keeps its row until it is deleted.
-            staged = db.execute(
-                "SELECT rel_path, start_offset, end_offset, named_at FROM extent"
-                " WHERE rel_path IS NOT NULL AND rel_path NOT LIKE '%://%'"
-                " AND rel_path NOT IN (SELECT rel_path FROM pending_delete)"
-                " ORDER BY start_offset"
-            ).fetchall()
-            swaps = {
-                path for (path,) in db.execute("SELECT rel_path FROM awaiting_swap")
-            }
-            deletes = db.execute(
-                "SELECT rel_path LIKE '%://%', superseded_at FROM pending_delete"
-            ).fetchall()
-
-        config = LogConfig.from_json(meta["config"])
-        files = [
-            DataFile(
-                path,
-                (database.parents[1] / path).stat().st_size,
-                end - start,
-                start,
-                end,
-            )
-            for path, start, end, _ in staged
-        ]
-        # A flushed publish takes every sealed file, and the passes between
-        # two flushes only what compaction has finished with.
-        flushed = (now - _PUBLISH_FLUSH_LAG) // FLUSH_EVERY * FLUSH_EVERY
-        flushed += _PUBLISH_FLUSH_LAG
-        unpublished = {path for path, _, end, _ in staged if end > through + 1}
-        late = {path for path, _, _, named in staged if named < flushed} & unpublished
-        ordinary = _publishable(files, config, through + 1, swaps)
-        grace = (
-            config.staging_snapshot_retention.total_seconds(),
-            config.published_snapshot_retention.total_seconds(),
-        )
-        expired = [0, 0]
-        for published, superseded in deletes:
-            expired[published] += superseded <= now - grace[published]
 
         return cls(
             unpublished_rows=last - through,
             oldest_unpublished_s=0.0 if stamped is None else now - stamped[0] / 1e6,
-            due={
-                "seal": unsealed,
-                "compact": _mergeable(files, config, through + 1, swaps),
-                "publish": len(late | ordinary),
-                "clean": max(0, through + 1 - first) if first else 0,
-                "clean files": expired[False],
-                "clean-published": expired[True],
-            },
-            kept={
-                "sealed, before their flush": len(unpublished - late - ordinary),
-                "merged, before their swap": len(swaps - ordinary),
-                "published, in staging": len(staged) - len(unpublished),
-                "deletes in grace, staging": sum(not d[0] for d in deletes)
-                - expired[False],
-                "deletes in grace, published": sum(d[0] for d in deletes)
-                - expired[True],
-            },
         )
-
-
-def _publishable(
-    files: list[DataFile], config: LogConfig, floor: int, swaps: set[str]
-) -> set[str]:
-    """The files a publish without `flush` would push or swap in now.
-
-    litelink's own rule (`WriteHandle._settled`, `Maintenance.swap_window`),
-    from the same `stable_prefix` those read: every file compaction has
-    finished with, whenever it was sealed, and with `compact_max_files` the
-    in-progress file too, once it is owed a swap."""
-    settled = stable_prefix(files, config.compact_size, config.compact_min_files)
-    taken = {f.path for f in files[:settled] if f.end > floor or f.path in swaps}
-    if config.compact_max_files is not None:
-        for stretch in stretches(files, config.compact_size):
-            head = stretch.files[0]
-            if stretch.open and head.end <= floor and head.path in swaps:
-                taken.add(head.path)
-
-    return taken
-
-
-def _mergeable(
-    files: list[DataFile], config: LogConfig, floor: int, swaps: set[str]
-) -> int:
-    """How many files a compaction pass would merge now.
-
-    litelink's own rule, private as it is, because the count of small files is
-    not one: it leaves an in-progress file alone until enough waits behind it.
-    A push in flight can hold some of them for the seconds it takes."""
-    return sum(
-        len(run)
-        for stretch in stretches(files, config.compact_size)
-        for run in merges(
-            stretch,
-            config.compact_size,
-            config.compact_step,
-            config.compact_min_files,
-            floor,
-            flush=False,
-            max_files=config.compact_max_files,
-            head_owed=stretch.open and stretch.files[0].path in swaps,
-        )
-    )
 
 
 # -- the broker's health -----------------------------------------------------------

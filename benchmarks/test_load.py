@@ -19,7 +19,6 @@ import time
 from array import array
 from contextlib import closing, suppress
 from dataclasses import asdict
-from datetime import timedelta
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, cast
@@ -27,11 +26,9 @@ from typing import Any, cast
 import _load_keep
 import _load_measure
 import load
-import pyarrow as pa
 import pytest
-from _load_measure import Backlog, Busy, Disk, Health, Tree, Usage, split, tree
+from _load_measure import Busy, Disk, Health, Tree, Unpublished, Usage, split, tree
 from _load_publish import Counts, Lines, Publisher, Traffic, text_pool
-from litelink import LogConfig, WriteHandle
 from streamcast_client import Publication, Rejected
 from streamcast_client._protocol import greeting, parse_greeting
 from websockets.exceptions import ConnectionClosedError
@@ -134,9 +131,14 @@ def test_a_restarted_role_has_no_split(after, pid):
     assert parts.whole == pytest.approx(after.cpu_s - 16.0)
 
 
-def sample(at: float, busy: float, trees: dict[str, Tree], backlog=None) -> load.Sample:
+def sample(
+    at: float,
+    busy: float,
+    trees: dict[str, Tree],
+    unpublished: Unpublished | None = None,
+) -> load.Sample:
     roles: dict[str, int | None] = dict.fromkeys(load.ROLES, 7)
-    return load.Sample(at, Busy(user=busy), Busy(), Disk(), trees, roles, backlog)
+    return load.Sample(at, Busy(user=busy), Busy(), Disk(), trees, roles, unpublished)
 
 
 def test_the_cpu_columns_add_up_to_the_whole_cores():
@@ -283,168 +285,48 @@ async def test_a_row_answered_twice_is_counted_once():
     assert not publisher.unsettled()
 
 
-# -- lag, backlog and health -------------------------------------------------------
-
-NOW = 1_800_000_030.0
-"""Thirty seconds past a minute, so 25 past the last flushed publish."""
+# -- lag and health ----------------------------------------------------------------
 
 
-@pytest.fixture
-def database(tmp_path):
-    """A log's own tables, as far as `Backlog` reads them."""
-    path = tmp_path / "log" / "buffer.db"
-    path.parent.mkdir()
-    config = LogConfig(
-        staging_snapshot_retention=timedelta(minutes=15),
-        published_snapshot_retention=timedelta(hours=1),
-    )
+def test_the_oldest_unpublished_row_is_the_first_above_the_watermark(tmp_path):
+    path = tmp_path / "buffer.db"
+    now = 1_800_000_030
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""
             CREATE TABLE meta (k TEXT, v TEXT);
             CREATE TABLE buffer (
                 litelink_offset INTEGER PRIMARY KEY AUTOINCREMENT, streamcast_ts INTEGER
             );
-            CREATE TABLE extent (
-                start_offset INTEGER, end_offset INTEGER, rel_path TEXT, named_at INTEGER
-            );
-            CREATE TABLE pending_delete (rel_path TEXT, superseded_at INTEGER);
-            CREATE TABLE awaiting_swap (rel_path TEXT);
+            INSERT INTO meta VALUES ('published_through', '10');
         """)
-        db.execute("INSERT INTO meta VALUES ('config', ?)", (config.to_json(),))
-        yield path, db
+        db.executemany(
+            "INSERT INTO buffer VALUES (?, ?)",
+            [(offset, (now - 100 + offset) * 10**6) for offset in range(8, 41)],
+        )
+        db.commit()
 
+    seen = Unpublished.read(path, now)
 
-def test_kept_files_are_not_a_backlog(database):
-    path, db = database
-    db.execute("INSERT INTO meta VALUES ('published_through', '10')")
-    db.execute("INSERT INTO buffer VALUES (10, ?)", (int(NOW - 90) * 10**6,))
-    db.execute("DELETE FROM buffer")  # published, and cleaned
-    (path.parent / "one.parquet").write_bytes(b"x")
-    db.execute("INSERT INTO extent VALUES (1, 11, 'log/one.parquet', ?)", (NOW - 60,))
-    db.execute("INSERT INTO pending_delete VALUES ('log/old', ?)", (NOW - 60,))
-    db.execute("INSERT INTO pending_delete VALUES ('s3://b/old', ?)", (NOW - 1800,))
-    db.commit()
-
-    seen = Backlog.read(path, NOW)
-
-    assert not any(seen.due.values())
-    assert seen.unpublished_rows == 0 and seen.oldest_unpublished_s == 0
-    assert seen.kept["published, in staging"] == 1
-    assert seen.kept["deletes in grace, staging"] == 1
-    assert seen.kept["deletes in grace, published"] == 1
-
-
-def test_work_is_due_to_the_role_that_does_it(database):
-    path, db = database
-    db.execute("INSERT INTO meta VALUES ('published_through', '10')")
-    db.executemany(
-        "INSERT INTO buffer VALUES (?, ?)",
-        [(offset, int(NOW - 100 + offset) * 10**6) for offset in range(8, 41)],
-    )
-    for start, end, name, named in (
-        (11, 21, "log/before-the-flush", NOW - 40),
-        (21, 31, "log/since-the-flush", NOW - 10),
-        (31, 36, None, None),
-    ):
-        db.execute("INSERT INTO extent VALUES (?, ?, ?, ?)", (start, end, name, named))
-        if name:
-            (path.parents[1] / name).write_bytes(b"x")
-
-    db.execute("INSERT INTO pending_delete VALUES ('log/old', ?)", (NOW - 1000,))
-    db.execute("INSERT INTO pending_delete VALUES ('s3://b/old', ?)", (NOW - 4000,))
-    db.commit()
-
-    seen = Backlog.read(path, NOW)
-
-    assert seen.due == {
-        "seal": 1,
-        "compact": 0,
-        "publish": 1,
-        "clean": 3,  # rows 8 to 10
-        "clean files": 1,
-        "clean-published": 1,
-    }
-    assert seen.kept["sealed, before their flush"] == 1
     assert seen.unpublished_rows == 30
     assert seen.oldest_unpublished_s == 89  # row 11's own stamp
 
 
-MIB = 1 << 20
-
-
-@pytest.mark.parametrize(
-    ("config", "flushes", "taken", "held"),
-    [
-        # Full as soon as it is sealed, so compaction is finished with it.
-        (LogConfig(target_compact_size=1), 0, 1, {}),
-        (LogConfig(), 0, 0, {"sealed, before their flush": 1}),
-        # The in-progress file, grown over copies a flush had pushed.
-        (LogConfig(compact_max_files=2), 3, 1, {}),
-        (
-            LogConfig(target_compact_size=MIB, target_compact_step_size=1),
-            3,
-            0,
-            {"merged, before their swap": 1},
-        ),
-    ],
-    ids=["finished", "unfinished", "swap", "swap held"],
-)
-def test_publish_is_due_what_a_pass_between_flushes_takes(
-    tmp_path, config, flushes, taken, held
-):
-    """Against litelink's own `publish`, on a log of its own."""
-    path = tmp_path / "log" / "buffer.db"
-    schema = pa.schema([("streamcast_ts", pa.int64())])
-
-    def read() -> Backlog:
-        # Before any flush there has been, so none of it is late.
-        return Backlog.read(path, 0)
-
-    def unpublished() -> int:
-        seen = read()
-        with closing(sqlite3.connect(path)) as db:
-            (owed,) = db.execute("SELECT count(*) FROM awaiting_swap").fetchone()
-
-        return owed + (seen.unpublished_rows > 0)
-
-    with WriteHandle.new(tmp_path, "log", schema=schema, config=config) as log:
-        for _ in range(max(1, flushes)):
-            log.append({"streamcast_ts": 1})
-            log.seal(flush=True)
-            if flushes:
-                log.publish(flush=True)
-
-        if flushes:
-            log.compact()
-
-        before, waiting = read(), unpublished()
-        log.publish()
-
-        assert waiting == 1
-        assert before.due["publish"] == taken
-        assert waiting - unpublished() == taken
-        assert read().due["publish"] == 0
-        kept = ("sealed, before their flush", "merged, before their swap")
-        assert {name: before.kept[name] for name in kept if before.kept[name]} == held
-
-
 def test_a_missed_sample_is_not_a_published_log():
-    late = Backlog(5, 40.0, {"publish": 2}, {})
-    none = Backlog(0, 0.0, {"publish": 0}, {})
-    trees: dict[str, Tree] = {}
+    late = Unpublished(5, 40.0)
+    later = Unpublished(5, 42.0)
+    none = Unpublished(0, 0.0)
     samples = [
-        sample(at, 0, trees, backlog)
-        for at, backlog in enumerate([none, late, None, late, none])
+        sample(at, 0, {}, unpublished)
+        for at, unpublished in enumerate([none, late, None, later, None, none])
     ]
 
     report = load.backlog_report(samples, 2)
 
+    assert report["samples"] == 3
     assert report["missed"] == 1
     assert report["worst_unpublished_s"] == 40
-    assert report["due"]["publish"]["at_stop"] is None
-    assert report["due"]["publish"]["longest_due_s"] == 2
-    assert load.lag({"backlog": report}) == "40 (1 missed)"
-    assert load.lag({"backlog": load.backlog_report([samples[2]], 0)}) == (
+    assert load.lag({"unpublished": report}) == "40 (1 missed)"
+    assert load.lag({"unpublished": load.backlog_report([samples[2]], 0)}) == (
         "n/a (1 missed)"
     )
 

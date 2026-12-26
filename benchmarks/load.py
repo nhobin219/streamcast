@@ -39,12 +39,12 @@ from typing import IO, Any
 import s3fs
 from _load_keep import Keeper, kept
 from _load_measure import (
-    Backlog,
     Busy,
     Disk,
     Health,
     Split,
     Tree,
+    Unpublished,
     Usage,
     peak_rss_kib,
     split,
@@ -383,7 +383,7 @@ class Sample:
     """By container: the broker's, and each role's under its supervisor."""
     roles: dict[str, int | None]
     """The pid each supervisor gave for its role."""
-    backlog: Backlog | None
+    unpublished: Unpublished | None
     """None when the log could not be read: a gap, and never a zero."""
 
 
@@ -414,11 +414,9 @@ class Watch:
             container.peak_anon_mib = max(container.peak_anon_mib, anon)
 
         try:
-            backlog = Backlog.read(self._database)
-        except (sqlite3.OperationalError, FileNotFoundError):
-            # Locked past the driver's five seconds, or a file deleted between
-            # the read that listed it and the one that sized it.
-            backlog = None
+            unpublished = Unpublished.read(self._database)
+        except sqlite3.OperationalError:
+            unpublished = None
 
         sample = Sample(
             now,
@@ -427,7 +425,7 @@ class Watch:
             Disk.under(office.keeper.work),
             trees,
             roles,
-            backlog,
+            unpublished,
         )
         self.samples.append(sample)
         held = held_mib(office.keeper.work / "streams")
@@ -436,7 +434,7 @@ class Watch:
             "at": now - self.samples[0].at,
             "confined_s": sample.confined.total - self.samples[0].confined.total,
             "streams_mib": held,
-            "backlog": backlog and asdict(backlog),
+            "unpublished": unpublished and asdict(unpublished),
             "containers": {
                 name: {"cpu_s": t.cpu_s, "write_bytes": t.write_bytes,
                        "rss_kib": t.rss_kib, "anon_kib": t.anon_kib}
@@ -465,8 +463,8 @@ class Watch:
         return supervised["pid"]
 
     def published(self) -> bool:
-        backlog = self.samples[-1].backlog
-        return backlog is not None and backlog.unpublished_rows == 0
+        unpublished = self.samples[-1].unpublished
+        return unpublished is not None and unpublished.unpublished_rows == 0
 
 
 def held_mib(directory: Path) -> float:
@@ -529,42 +527,15 @@ def cpu(first: Sample, last: Sample) -> dict[str, Any]:
 
 
 def backlog_report(samples: list[Sample], stopped: int) -> dict:
-    """Each role's work, over every sample that could be read.
-
-    `longest_due_s` is the longest that some was due without a break. A role
-    that keeps up empties its queue within a pass or two."""
-    read = [(sample.at, sample.backlog) for sample in samples if sample.backlog]
-    if not read:
-        return {"samples": len(samples), "missed": len(samples)}
-
-    at_stop = samples[stopped].backlog
-    longest = dict.fromkeys(read[0][1].due, 0.0)
-    since: dict[str, float] = {}
-    for at, backlog in read:
-        for name, due in backlog.due.items():
-            if not due:
-                since.pop(name, None)
-                continue
-
-            longest[name] = max(longest[name], at - since.setdefault(name, at))
-
-    loaded = [s.backlog for s in samples[: stopped + 1] if s.backlog]
+    """Publication lag and sampling coverage during the load."""
+    loaded = samples[: stopped + 1]
+    read = [sample.unpublished for sample in loaded if sample.unpublished is not None]
     return {
-        "samples": len(samples),
-        "missed": len(samples) - len(read),
+        "samples": len(loaded),
+        "missed": len(loaded) - len(read),
         "worst_unpublished_s": max(
-            (backlog.oldest_unpublished_s for backlog in loaded), default=None
+            (unpublished.oldest_unpublished_s for unpublished in read), default=None
         ),
-        "due": {
-            name: {
-                "worst": max(backlog.due[name] for _, backlog in read),
-                "at_stop": None if at_stop is None else at_stop.due[name],
-                "at_end": read[-1][1].due[name],
-                "longest_due_s": longest[name],
-            }
-            for name in longest
-        },
-        "kept_at_end": read[-1][1].kept,
     }
 
 
@@ -720,7 +691,7 @@ def measure(
             "caught_up": watch.published(),
             "caught_up_after_s": watch.samples[-1].at - stop,
         },
-        "backlog": backlog_report(watch.samples, loaded),
+        "unpublished": backlog_report(watch.samples, loaded),
         "passes_refused": {r: refusals(out / f"{r}.log") for r in ROLES},
     }
 
@@ -740,9 +711,9 @@ def livez_failures(result: dict) -> str:
 
 def lag(result: dict) -> str:
     """The oldest unpublished row, with the samples that could not be read."""
-    backlog = result["backlog"]
-    missed = f" ({backlog['missed']} missed)" if backlog["missed"] else ""
-    return shown(backlog.get("worst_unpublished_s"), 0) + missed
+    unpublished = result["unpublished"]
+    missed = f" ({unpublished['missed']} missed)" if unpublished["missed"] else ""
+    return shown(unpublished["worst_unpublished_s"], 0) + missed
 
 
 COLUMNS = (
@@ -799,21 +770,6 @@ def containers_table(result: dict) -> str:
             f" {shown(used['probes'], 3)} | {shown(used['whole'], 3)} |"
             f" {c['peak_mib']:.0f} | {c['peak_anon_mib']:.0f} | {c['limit_mib']} |"
             f" {c['worst_pass_age_s']:.0f} | {c['restarts']} | {len(c['errors'])} |"
-        )
-
-    return "\n".join(lines)
-
-
-def backlog_table(result: dict) -> str:
-    lines = [
-        "| work due to | worst | at the stop | at the end | longest without a break s |",
-        "|---|---|---|---|---|",
-    ]
-    for name, due in result["backlog"].get("due", {}).items():
-        at_stop = "missed" if due["at_stop"] is None else due["at_stop"]
-        lines.append(
-            f"| {name} | {due['worst']} | {at_stop} | {due['at_end']} |"
-            f" {due['longest_due_s']:.0f} |"
         )
 
     return "\n".join(lines)
@@ -914,7 +870,7 @@ def main() -> None:
     for result in results:
         print(f"\n{result['traffic']['publishers']} publishers at "
               f"{result['traffic']['rate']:g} rows/s, probes {result['label']}\n")  # fmt: skip
-        print(containers_table(result), backlog_table(result), sep="\n\n")
+        print(containers_table(result))
 
     print(f"\nEach run's logs and result.json: {output}")
 
