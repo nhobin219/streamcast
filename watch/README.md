@@ -7,25 +7,25 @@ sends one notice when a rule starts to hold and one when it clears. A rule it ca
 evaluate is said to be UNKNOWN, never taken as clear.
 
 ```bash
-pip install streamcast-watch==0.34.3
+pip install streamcast-watch==0.34.4
 streamcast-watch alert --rules rules.yaml --broker ws://127.0.0.1:8765 --notifier log
 ```
 
 The PyPI project is **`streamcast-watch`**, first published with 0.33.0;
-install `streamcast-watch[aws]==0.34.3` for SNS and CloudWatch. The release image is
-`ghcr.io/nhobin219/streamcast-watch:0.34.3` (linux/amd64 and linux/arm64), with the
+install `streamcast-watch[aws]==0.34.4` for SNS and CloudWatch. The release image is
+`ghcr.io/nhobin219/streamcast-watch:0.34.4` (linux/amd64 and linux/arm64), with the
 AWS extra installed. It runs `tini -- streamcast-watch` as `10001:10001`:
 
 ```sh
-docker run --rm ghcr.io/nhobin219/streamcast-watch:0.34.3 --help
+docker run --rm ghcr.io/nhobin219/streamcast-watch:0.34.4 --help
 ```
 
 For deployment, pin the multi-arch manifest digest printed by the release's
 **Publish versioned multi-architecture watch image → Merge release digests** step:
 read `pushing sha256:… to ghcr.io/nhobin219/streamcast-watch:X.Y.Z` for the
 index digest, not the `copying` lines. Cross-check the top-level `Digest:` from
-`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:0.34.3`,
-and pin `ghcr.io/nhobin219/streamcast-watch:0.34.3@sha256:…`.
+`docker buildx imagetools inspect ghcr.io/nhobin219/streamcast-watch:0.34.4`,
+and pin `ghcr.io/nhobin219/streamcast-watch:0.34.4@sha256:…`.
 See [release preparation](../docs/RELEASE.md) before the first tag.
 
 Its other half is a publisher: `streamcast-watch publish` reads, from inside a

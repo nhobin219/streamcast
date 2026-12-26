@@ -75,7 +75,7 @@ one changelog; wire compatibility remains governed by the protocol version.
 `streamcast-watch` (in `watch/`) is a subscriber that alerts on rules over streams,
 built on the client alone; see [Alerting on a stream](#alerting-on-a-stream-streamcast-watch).
 First published in 0.33.0, install it with `pip install streamcast-watch` or run
-`ghcr.io/nhobin219/streamcast-watch:0.34.3`.
+`ghcr.io/nhobin219/streamcast-watch:0.34.4`.
 
 ## `StreamHandle`
 
@@ -477,7 +477,7 @@ server closes:
 | `seal` | `seal()`, and `seal(flush=True)` once per `flush_every` | 0.25 s |
 | `compact` | `compact()` | 10 s |
 | `publish` | `publish()`, and `publish(flush=True)` once per `flush_every` | 10 s |
-| `clean` | `evict()`, `reclaim("buffer")`, `reclaim("staging")`, `sweep("staging")` | 10 s |
+| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("staging")`, `sweep("staging")`, then `reclaim("buffer")` when that is cheap or the file has outgrown the stream | 10 s |
 | `clean-published` | `reclaim("published")`, `sweep("published")` | 60 s |
 
 A step gets its own process when it is heavy on CPU or the network, so a minute-long push
@@ -578,6 +578,35 @@ can grow the buffer without bound. `staging_max_bytes` limits staging, and
 `max_inbound` limits queued writes; neither caps retained buffer rows. The cleaner
 evicts buffer rows before staging so the files proving publication remain
 available, then reclaims SQLite free pages; that reclaim can block appends.
+
+The cleaner targets 2 MiB per delete, measured from the oldest published rows
+eligible for the next delete, including record overhead for NULL columns.
+A row wider than the target goes on its own.
+After each step the cleaner waits as long as the call took, up to 0.1 s and
+within the pass's time budget, to give waiting appends a turn at SQLite's lock.
+It raises the byte target to aim for twice the bytes that arrive while the pass
+runs. After 20 seconds of paced cleanup it asks litelink to delete
+the rest of the pass's published prefix in one call. The in-flight and final
+deletes can run past the budget, stall appends, and add to the 85 seconds above.
+Staging cleanup follows the buffer deletion and stops at the prefix actually
+cleared, before any buffer vacuum.
+
+SQLite reuses freed pages before it grows the file, so without a vacuum `buffer.db`
+keeps its high-water allocation through usual traffic and a publication outage.
+The cleaner vacuums when at least 8 MiB is free and either its preflight
+estimates at most 2 MiB of live pages or the file exceeds twice the largest
+live allocation seen before the last five passes that deleted rows. The second
+case returns space on a continuously written stream once five smaller deletions
+have displaced the outage in that history. Smaller allocations are kept for
+reuse while the stream is busy. The preflight runs before litelink acquires
+the vacuum's write lock. A busy writer can grow the live allocation past 2 MiB
+in that interval, and appends then wait while the vacuum copies the larger live
+allocation: about 80 ms at 16 MiB live in local runs, against 2 ms at 0.1 MiB.
+A log's own `vacuum_free_ratio` (`Storage.config`, or
+`[storage_profiles.NAME.config]`) replaces both cases with a free share of the
+file. The 8 MiB minimum still applies, and `1.0` keeps the free pages for reuse.
+With WAL replication a restore downloads the free pages too, so lower the
+ratio for such a log if restore time matters more than append latency.
 
 The published table is what a catch-up, a snapshot and a `Live` view read, so this is also
 their freshness: a `Live` view holds every row not yet published in memory, up to
@@ -2785,7 +2814,7 @@ reasoning. Its other command, `publish`, writes what the Kubernetes API says of 
 list of workloads to a metrics stream. First published in 0.33.0, it is installed
 with `pip install streamcast-watch` (or `pip install 'streamcast-watch[aws]'` for
 SNS and CloudWatch). The release workflow publishes its image,
-`ghcr.io/nhobin219/streamcast-watch:0.34.3`, from `docker/watch.Dockerfile`, with the
+`ghcr.io/nhobin219/streamcast-watch:0.34.4`, from `docker/watch.Dockerfile`, with the
 AWS extra installed; CI builds and checks it on every pull request.
 
 ```

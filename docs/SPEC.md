@@ -703,6 +703,14 @@ and filters it by offset. That tail is cached per handle and shared by every
 query on it, not paid per replay or per subscriber, and it is bounded by the
 seal threshold only while a maintainer keeps sealing.
 
+The cleaner fixes the published prefix at the start of each pass. Every
+delete asks litelink to verify publication and can only narrow that range.
+A stop between steps leaves a prefix removed and its staging proof intact.
+Staging eviction follows the buffer deletion and stops at the prefix it
+cleared, so a publication during a pass keeps its proof for the next one.
+The cleaner limits how long it paces deletes before finishing the prefix in
+one call. See [API.md](API.md#maintain) for the pacing and reclaim policy.
+
 ### A subscriber that walks away
 
 A disconnect is noticed by `send` raising — but only if there is something to

@@ -371,6 +371,7 @@ src/streamcast/
     _remote.py      shipping a consumer's cursor to S3, for recovery on another box
     _schema.py      JSON Schema <-> Arrow, the layer that keeps pyarrow out of sight
     _maintain.py    the maintainer: five role subprocesses, and the supervisor of each
+    _buffer.py      what the clean role does to buffer.db, in short holds of its write lock
     _replicate.py   the litestream sidecar: flock-guarded, never two on one db
     _process.py     starting a child the kernel kills with the server
     _stats.py       Stats — what a stream reports about itself, and /stats
