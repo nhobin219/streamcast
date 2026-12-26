@@ -111,7 +111,7 @@ class Work:
 class Counts:
     """What became of every row offered. Each is in exactly one of
     `acknowledged_in_window`, `acknowledged_late`, `rejected`, `dropped`,
-    `in_flight` and `never_sent`, so the six add up to `offered`."""
+    `attempted` and `never_sent`, so the six add up to `offered`."""
 
     offered: int = 0
     offered_bytes: int = 0
@@ -123,12 +123,14 @@ class Counts:
     """Refused by the broker, which a sortie does not send again."""
     dropped: int = 0
     """Did not fit the outbox."""
-    in_flight: int = 0
-    """Sent and not answered by the end of the drain: whether the broker has
-    them is not known here."""
+    attempted: int = 0
+    """A send was begun, and no answer had come by the end of the drain.
+    Whether the broker has them is not known here, nor whether they were ever
+    written: a send raises the same way when the connection closed before its
+    frame as when it closed after."""
     never_sent: int = 0
-    """Still behind the window at the end of the drain, where a real sortie
-    would go on sending. The broker has never seen them."""
+    """No send was ever begun, where a real sortie would go on sending. The
+    broker has never seen them."""
     held_peak: int = 0
     """The most rows one publisher held at once, in flight or waiting."""
     windows_filled: int = 0
@@ -144,7 +146,9 @@ class Held:
     due: float
     size: int
     row: dict[str, object]
-    sent: bool = False
+    attempted: bool = False
+    """Set before the send and never cleared, so that a row without it is
+    certain not to have reached the broker."""
     settled: bool = False
     """Acknowledged or rejected, and counted: one sent again after a
     reconnect can be answered twice."""
@@ -316,7 +320,7 @@ class Publisher:
         while True:
             while len(in_flight) < min(MAX_IN_FLIGHT, len(self._box)):
                 held = self._box[len(in_flight)]
-                held.sent = True
+                held.attempted = True
                 sent = await sender.submit(held.row)
                 sent.add_done_callback(lambda done, held=held: self._ack(done, held))
                 in_flight.append(sent)
@@ -356,9 +360,9 @@ class Publisher:
             self._counts.rejected += 1
 
     def unsettled(self) -> Counter[str]:
-        """What is left in the outbox, by whether it was ever sent."""
+        """What is left in the outbox, by whether a send of it ever began."""
         return Counter(
-            "in_flight" if held.sent else "never_sent"
+            "attempted" if held.attempted else "never_sent"
             for held in self._box
             if not held.settled
         )

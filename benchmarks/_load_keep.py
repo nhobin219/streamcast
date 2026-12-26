@@ -5,8 +5,9 @@
 `load.py` cannot be that owner itself: a SIGKILL runs none of its `finally`
 blocks, and a process group misses whatever left it (`start_new_session`) or
 lost its parent. So each run has a keeper, a small process of its own that
-starts every service and holds the run's directories. It ends the run, killing
-every process in it and deleting both directories, as soon as
+starts every service, and every command that sets one up, and holds the run's
+directories. It ends the run, killing every process in it and deleting both
+directories, as soon as
 
 - `load.py` asks, once the run is measured, when services get to stop in order;
 - `load.py` dies, however it dies: the pipe between them closes; or
@@ -16,7 +17,8 @@ It finds what to kill by descent, never by a name. `PR_SET_CHILD_SUBREAPER`
 makes the kernel hand it any orphan below it, so the role a killed supervisor
 leaves behind is still its descendant. `load.py` sets the same on itself, so a
 killed keeper's processes fall to it. Only a SIGKILL of both at once leaves
-anything running.
+any of a run's processes running. What `load.py` asks git, the install and
+RustFS about their versions, before its first run, is no run's and not kept.
 
 Linux only, and standard library only: it lives beside what is measured.
 """
@@ -125,6 +127,22 @@ class Keeper:
             secret=secret,
             finishes=finishes,
         )["pid"]
+
+    def finish(
+        self,
+        name: str,
+        command: list[str],
+        env: dict[str, str],
+        log: Path,
+        *,
+        secret: str | None = None,
+    ) -> None:
+        """Run a command to its end; `RunEnded` if that is not an exit of 0.
+
+        For what sets a run up. A child of `load.py` would outlive its SIGKILL."""
+        self.start(name, command, env, log, secret=secret, finishes=True)
+        while name not in self.finished():
+            time.sleep(0.05)
 
     def finished(self) -> set[str]:
         """Which services have exited 0; `RunEnded` if any exited otherwise."""

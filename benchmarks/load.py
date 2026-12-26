@@ -25,7 +25,6 @@ import signal
 import socket
 import sqlite3
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
@@ -91,6 +90,16 @@ UNSCORED = (
     "s.prefer_child = lambda: None;"
     "sys.exit(s.main())"
 )
+
+# As hhr-infra's `provision.py` keeps the stream: for 90 days.
+RETAIN = (
+    "import datetime, sys, streamcast;"
+    "streamcast.StreamHandle.retain(sys.argv[1], root=sys.argv[2],"
+    " max_age=datetime.timedelta(days=90))"
+)
+
+# Tried in a process of its own: the score cannot be lowered again.
+SCORE = "echo 1000 > /proc/self/oom_score_adj && echo raised; true"
 
 
 # -- starting it -------------------------------------------------------------------
@@ -205,11 +214,9 @@ target_row_group_size = 16777216
 """
 
 
-def provision(
-    port: int, work: Path, python: Path, env: dict[str, str], token: str
-) -> None:
+def provision(port: int, token: str) -> None:
     """The stream, as hhr-infra's `provision.py` declares it: created from the
-    storage profile, served, and kept for 90 days."""
+    storage profile and served."""
     path = f"/control/v1/streams/{STREAM}"
     auth = {"Authorization": f"Bearer {token}"}
 
@@ -233,26 +240,14 @@ def provision(
     wait_for("the stream", lambda: record()[1]["pending"] is None)
     put(f"{path}/desired", {"state": "serving"}, {"If-Match": record()[0]})
     wait_for("serving", lambda: record()[1]["observed"]["state"] == "serving")
-    retain = (
-        "import datetime, sys, streamcast;"
-        "streamcast.StreamHandle.retain(sys.argv[1], root=sys.argv[2],"
-        " max_age=datetime.timedelta(days=90))"
-    )
-    subprocess.run(
-        [python, "-P", "-c", retain, STREAM, f"{work}/streams"], env=env, check=True
-    )
 
 
-def supervisor(role: str, run: Path, probe_period: int, python: Path) -> list[str]:
-    """One role container's command, as the chart writes it."""
-    score = Path("/proc/self/oom_score_adj")
-    # Tried in a child: the score cannot be lowered again.
-    allowed = subprocess.run(["sh", "-c", f"echo 1000 > {score}"], capture_output=True)
-    start = (
-        ["streamcast-supervise"]
-        if allowed.returncode == 0
-        else [str(python), "-P", "-c", UNSCORED]
-    )
+def supervisor(
+    role: str, run: Path, probe_period: int, python: Path, *, scored: bool
+) -> list[str]:
+    """One role container's command, as the chart writes it. `scored` says
+    whether a process may raise its OOM score here."""
+    start = ["streamcast-supervise"] if scored else [str(python), "-P", "-c", UNSCORED]
     return [
         *start,
         *("--status", f"{run}/{role}-{GROUP}.supervise.json", "--run-dir", str(run)),
@@ -319,6 +314,11 @@ def office(rig: Rig, probes: str, out: Path) -> Iterator[Office]:
             log = out / f"{name}.log"
             return keeper.start(name, pinned(command, cpus), env, log, secret=secret)
 
+        def finish(name: str, command: list[str], secret: str | None = None) -> str:
+            log = out / f"{name}.log"
+            keeper.finish(name, pinned(command, rig.load), env, log, secret=secret)
+            return log.read_text()
+
         address = f"127.0.0.1:{s3_port}"
         start("rustfs", [rig.rustfs, "--address", address, f"{work}/objects"], rig.load)
         # Any answer means it listens: an anonymous request is refused.
@@ -329,19 +329,22 @@ def office(rig: Rig, probes: str, out: Path) -> Iterator[Office]:
             client_kwargs={"endpoint_url": endpoint, "region_name": "us-east-1"},
             config_kwargs={"proxies": {}},
         ).mkdir(BUCKET)
-        streamcast = rig.binaries / "streamcast"
-        subprocess.run(
-            [streamcast, "init-registry", "--config", str(config)],
-            env=env,
-            input=token.encode(),
-            check=True,
+        finish(
+            "init-registry",
+            ["streamcast", "init-registry", "--config", str(config)],
+            token,
         )
         serve = ["streamcast", "serve", "--config", str(config)]
         pids = {"broker": start("broker", serve, rig.broker, token)}
         wait_for("the broker", lambda: request(port, "GET", "/readyz")[0] == 200)
-        provision(port, work, rig.python, env, token)
+        provision(port, token)
+        retain = [str(rig.python), "-P", "-c", RETAIN, STREAM, f"{work}/streams"]
+        finish("retain", retain)
+        scored = finish("oom-score", ["sh", "-c", SCORE]) == "raised\n"
         for role in ROLES:
-            command = supervisor(role, run, PROBE_PERIOD_S[probes], rig.python)
+            command = supervisor(
+                role, run, PROBE_PERIOD_S[probes], rig.python, scored=scored
+            )
             pids[role] = start(role, command, rig.broker)
 
         running = Office(port, keeper, pids)
@@ -412,7 +415,9 @@ class Watch:
 
         try:
             backlog = Backlog.read(self._database)
-        except sqlite3.OperationalError:  # locked past the driver's five seconds
+        except (sqlite3.OperationalError, FileNotFoundError):
+            # Locked past the driver's five seconds, or a file deleted between
+            # the read that listed it and the one that sized it.
             backlog = None
 
         sample = Sample(
@@ -607,7 +612,7 @@ SETTLED = (
     "acknowledged_late",
     "rejected",
     "dropped",
-    "in_flight",
+    "attempted",
     "never_sent",
 )
 """Where an offered row can end; see `Counts`."""
@@ -754,7 +759,7 @@ COLUMNS = (
         ),
     ),
     ("acked late", lambda r: r["rows"]["acknowledged_late"]),
-    ("in flight", lambda r: r["rows"]["in_flight"]),
+    ("attempted, unanswered", lambda r: r["rows"]["attempted"]),
     ("never sent", lambda r: r["rows"]["never_sent"]),
     ("rejected", lambda r: r["rows"]["rejected"]),
     ("dropped", lambda r: r["rows"]["dropped"]),

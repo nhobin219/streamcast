@@ -22,15 +22,20 @@ from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 from textwrap import dedent
+from typing import Any, cast
 
 import _load_keep
 import _load_measure
 import load
+import pyarrow as pa
 import pytest
 from _load_measure import Backlog, Busy, Disk, Health, Tree, Usage, split, tree
 from _load_publish import Counts, Lines, Publisher, Traffic, text_pool
-from litelink import LogConfig
-from streamcast_client import Rejected
+from litelink import LogConfig, WriteHandle
+from streamcast_client import Publication, Rejected
+from streamcast_client._protocol import greeting, parse_greeting
+from websockets.exceptions import ConnectionClosedError
+from websockets.protocol import State
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads Linux's /proc")
 
@@ -197,10 +202,61 @@ async def test_every_row_a_sortie_loses_shows_in_its_own_column(tmp_path):
     report = load.traffic_report([output], traffic, 60)
 
     printed = dict(load.COLUMNS)
-    names = ("rejected", "dropped", "in flight", "never sent", "acked late")
+    names = (
+        "rejected",
+        "dropped",
+        "attempted, unanswered",
+        "never sent",
+        "acked late",
+    )
     assert [printed[name](report) for name in names] == [1, 3, 64, 4, 0]
     assert report["rows"]["acknowledged_in_window"] == 1
     assert report["unaccounted"] == 0
+
+
+class Closing:
+    """A connection that closes under the first send: before its frame is
+    written, or once it is and before the send returns."""
+
+    def __init__(self, *, writes: bool) -> None:
+        self.written: list[str] = []
+        self._writes = writes
+        self.protocol = self
+        self.state = State.OPEN
+        self.close_exc = ConnectionClosedError(None, None)
+
+    async def send(self, frame: str, *, text: bool) -> None:
+        if self._writes:
+            self.written.append(frame)
+
+        self.state = State.CLOSED
+        raise self.close_exc
+
+
+@pytest.mark.parametrize("writes", [False, True], ids=["unwritten", "written"])
+async def test_a_send_cut_short_is_only_an_attempt(writes):
+    """The publisher sees the same of both, so it claims neither."""
+    traffic = Traffic(1, 1.3, 2, 1265, 3079, 61)
+    now = time.monotonic()
+    publisher = Publisher(
+        "ws://unused",
+        Lines(0, traffic, text_pool(61, 1 << 16)),
+        iter([now]),
+        traffic.burst,
+        now + 60,
+        Counts(),
+        array("d"),
+    )
+    await publisher.offer()
+    connection = Closing(writes=writes)
+    info = parse_greeting(
+        greeting(stream="sortie-logs", end_offset=1, replay=None, durable=True)
+    )
+    with pytest.raises(ConnectionClosedError):
+        await publisher._pump(Publication(cast(Any, connection), info, "sortie-logs"))
+
+    assert len(connection.written) == writes
+    assert publisher.unsettled() == {"attempted": 1, "never_sent": 1}
 
 
 async def test_a_row_answered_twice_is_counted_once():
@@ -313,6 +369,65 @@ def test_work_is_due_to_the_role_that_does_it(database):
     assert seen.oldest_unpublished_s == 89  # row 11's own stamp
 
 
+MIB = 1 << 20
+
+
+@pytest.mark.parametrize(
+    ("config", "flushes", "taken", "held"),
+    [
+        # Full as soon as it is sealed, so compaction is finished with it.
+        (LogConfig(target_compact_size=1), 0, 1, {}),
+        (LogConfig(), 0, 0, {"sealed, before their flush": 1}),
+        # The in-progress file, grown over copies a flush had pushed.
+        (LogConfig(compact_max_files=2), 3, 1, {}),
+        (
+            LogConfig(target_compact_size=MIB, target_compact_step_size=1),
+            3,
+            0,
+            {"merged, before their swap": 1},
+        ),
+    ],
+    ids=["finished", "unfinished", "swap", "swap held"],
+)
+def test_publish_is_due_what_a_pass_between_flushes_takes(
+    tmp_path, config, flushes, taken, held
+):
+    """Against litelink's own `publish`, on a log of its own."""
+    path = tmp_path / "log" / "buffer.db"
+    schema = pa.schema([("streamcast_ts", pa.int64())])
+
+    def read() -> Backlog:
+        # Before any flush there has been, so none of it is late.
+        return Backlog.read(path, 0)
+
+    def unpublished() -> int:
+        seen = read()
+        with closing(sqlite3.connect(path)) as db:
+            (owed,) = db.execute("SELECT count(*) FROM awaiting_swap").fetchone()
+
+        return owed + (seen.unpublished_rows > 0)
+
+    with WriteHandle.new(tmp_path, "log", schema=schema, config=config) as log:
+        for _ in range(max(1, flushes)):
+            log.append({"streamcast_ts": 1})
+            log.seal(flush=True)
+            if flushes:
+                log.publish(flush=True)
+
+        if flushes:
+            log.compact()
+
+        before, waiting = read(), unpublished()
+        log.publish()
+
+        assert waiting == 1
+        assert before.due["publish"] == taken
+        assert waiting - unpublished() == taken
+        assert read().due["publish"] == 0
+        kept = ("sealed, before their flush", "merged, before their swap")
+        assert {name: before.kept[name] for name in kept if before.kept[name]} == held
+
+
 def test_a_missed_sample_is_not_a_published_log():
     late = Backlog(5, 40.0, {"publish": 2}, {})
     none = Backlog(0, 0.0, {"publish": 0}, {})
@@ -415,6 +530,70 @@ def test_a_killed_owner_leaves_no_process_and_no_file(tmp_path, killed):
         assert "RunEnded: seal exited -9 during the run" in said
 
 
+SETUP = """
+import os, sys
+from pathlib import Path
+import load
+
+class Store:
+    def __init__(self, **_): pass
+    def mkdir(self, _): pass
+
+load.s3fs.S3FileSystem = Store
+record = b'{"pending": null, "observed": {"state": "serving"}}'
+load.request = lambda *_, **__: (200, "", record)
+here, cpus = Path(sys.argv[1]), os.sched_getaffinity(0)
+rig = load.Rig(str(here / "bin/rustfs"), here / "bin", cpus, cpus, here)
+with load.office(rig, "off", here):
+    pass
+"""
+
+
+@pytest.mark.parametrize("helper", ["streamcast init-registry", "python", "sh"])
+def test_a_driver_killed_during_setup_leaves_no_helper(tmp_path, helper):
+    """`load.office` itself, with the helper hung where the driver is killed."""
+    hung = tmp_path / "hung"
+    hang = f"echo $$ > {hung}.part; mv {hung}.part {hung}; exec sleep 600"
+    (tmp_path / "bin").mkdir()
+    for name, does in (
+        ("rustfs", "exec sleep 600"),
+        ("streamcast", '[ "$1" = init-registry ] || exec sleep 600'),
+        ("python", ""),
+        ("sh", 'exec /bin/sh "$@"'),
+    ):
+        tool = tmp_path / "bin" / name
+        first, _, argument = helper.partition(" ")
+        hangs = f'[ "{argument}" != "" ] && [ "$1" != "{argument}" ] || {{ {hang}; }}'
+        lines = ["#!/bin/sh", *([hangs] if name == first else []), does]
+        tool.write_text("\n".join(lines) + "\n")
+        tool.chmod(0o755)
+
+    with subprocess.Popen(
+        [sys.executable, "-c", SETUP, str(tmp_path)],
+        env=os.environ | {"PYTHONPATH": str(HERE)},
+    ) as driver:
+        while not hung.exists():
+            assert driver.poll() is None, "setup ended before the helper"
+            time.sleep(0.01)
+
+        assert list(tmp_path.glob("*-load"))
+        handle = os.pidfd_open(int(hung.read_text()))
+        try:
+            driver.kill()
+            assert select.select([handle], [], [], 10)[0], "still running"
+        finally:  # a failure must not leave behind what it found
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(handle, signal.SIGKILL)
+
+            os.close(handle)
+
+    # Deleted last, by the keeper, once nothing of the run is alive.
+    deadline = time.monotonic() + 10
+    while left := list(tmp_path.glob("*-load")):
+        assert time.monotonic() < deadline, left
+        time.sleep(0.01)
+
+
 def test_a_secret_reaches_a_service_and_no_file(tmp_path):
     seen = tmp_path / "seen"
     read = (
@@ -451,31 +630,49 @@ with _load_keep.kept(Path({str(tmp_path)!r})) as keeper:
 
 
 def recipe() -> str:
-    """The README's download, up to where the benchmark itself starts."""
+    """The README's whole block, the benchmark's own command included."""
     text = (HERE / "README.md").read_text()
-    return text[text.index("version=") : text.index("just bench-load --rustfs")]
+    block = text[text.index("version=") :]
+    return block[: block.index("```")]
 
 
-@pytest.mark.parametrize("curl", ["exit 22", "echo not RustFS > $archive"])
-def test_the_rustfs_recipe_extracts_nothing_unverified(tmp_path, curl):
-    """In a shell without `set -e`, as a reader pastes it."""
+@pytest.mark.parametrize(
+    ("breaks", "reaches"),
+    [
+        ({"curl": "exit 22"}, []),
+        ({"curl": "echo not RustFS > $archive"}, []),
+        ({"sha256sum": "exit 0", "unzip": "echo unzip >> $ran; exit 9"}, ["unzip"]),
+        ({"sha256sum": "exit 0"}, ["unzip", "just"]),
+    ],
+    ids=["no download", "another archive", "no extraction", "verified"],
+)
+def test_the_rustfs_recipe_stops_at_what_fails(tmp_path, breaks, reaches):
+    """In a shell without `set -e`, as a reader pastes it, over the binary an
+    earlier setup left."""
     tools = tmp_path / "tools"
     tools.mkdir()
-    marker = tmp_path / "extracted"
-    for name, does in (
-        ("curl", f'for archive; do archive="${{archive##*/}}"; done; {curl}'),
-        ("unzip", f"touch {marker}"),
-    ):
+    ran = tmp_path / "ran"
+    stale = tmp_path / "rustfs" / "rustfs"
+    stale.parent.mkdir()
+    stale.touch(0o755)
+    does = {
+        "curl": "echo RustFS > $archive",
+        "unzip": "echo unzip >> $ran",
+        "just": "echo just >> $ran",
+    } | breaks
+    for name, script in does.items():
         tool = tools / name
         tool.write_text(
             dedent(f"""\
             #!/bin/sh
-            {does}
+            ran={ran}
+            for archive; do archive="${{archive##*/}}"; done
+            {script}
         """)
         )
         tool.chmod(0o755)
 
-    ran = subprocess.run(
+    shell = subprocess.run(
         ["bash", "-c", recipe()],
         cwd=tmp_path,
         env={"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tmp_path)},
@@ -483,8 +680,8 @@ def test_the_rustfs_recipe_extracts_nothing_unverified(tmp_path, curl):
         timeout=30,
     )
 
-    assert ran.returncode != 0
-    assert not marker.exists()
+    assert (shell.returncode == 0) == ("just" in reaches)
+    assert (ran.read_text().split() if ran.exists() else []) == reaches
 
 
 def test_the_keeper_reads_only_the_standard_library():

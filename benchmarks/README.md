@@ -65,9 +65,9 @@ a real broker has and this leaves out, and any claim about one has to name them.
 
 It needs Linux, four CPUs and a RustFS binary, the version the replication tier runs. A
 container would do for the store but not for this: it has to be pinned to the
-publishers' CPUs. Fetching it is setup; a run itself never leaves loopback. Each step
-of the recipe waits on the one before, so an archive that did not arrive whole, or is not
-the pinned one, is never opened.
+publishers' CPUs. Fetching it is setup; a run itself never leaves loopback. The recipe is
+one chain, so an archive that did not arrive whole, or is not the pinned one, is never
+opened, and the benchmark never runs on a binary an earlier setup left behind.
 
 ```sh
 version=1.0.0-rc.4 arch=aarch64    # or x86_64
@@ -77,7 +77,7 @@ sha256sum --check --strict --ignore-missing <<EOF &&
 f3acebb751620d940c87882afc811210fc2e186f457978b83819a04df6087722  rustfs-linux-aarch64-gnu-v$version.zip
 aef6252edbd37b4652362b7c70b766fa5c3a1de1784f12ac7c94e8e92fda05f0  rustfs-linux-x86_64-gnu-v$version.zip
 EOF
-unzip "$archive" -d ~/rustfs && chmod +x ~/rustfs/rustfs
+unzip -o "$archive" -d ~/rustfs && chmod +x ~/rustfs/rustfs &&
 just bench-load --rustfs ~/rustfs/rustfs --data /a/real/disk --output load-results
 ```
 
@@ -86,12 +86,16 @@ publishers and the measuring are always this checkout's. One session of the thre
 settings, 0.34.2's own probes against 0.34.3's and none:
 
 ```sh
-git worktree add ../streamcast-0.34.2 v0.34.2
-(cd ../streamcast-0.34.2 && uv sync --frozen --no-dev)
-export session=probes-1
-just bench-load --session $session --probes on --install ../streamcast-0.34.2/.venv ...
+session=probes-1
+git worktree add ../streamcast-0.34.2 v0.34.2 &&
+(cd ../streamcast-0.34.2 && uv sync --frozen --no-dev) &&
+just bench-load --session $session --probes on --install ../streamcast-0.34.2/.venv ... &&
 just bench-load --session $session --probes on off ...
 ```
+
+`--install` changes the whole release, not the probes alone. The probes' CPU is counted by
+process, so it is theirs; a difference in latency or memory between two installs is between
+the two configurations. Only `on` against `off` in one install differs by the probes alone.
 
 Only runs of one `--session` belong in one table. Each `result.json` has its `provenance`:
 the session, the command, this checkout's commit, the version and commit the broker ran,
@@ -116,7 +120,7 @@ before the run, which is what of `other` was there already.
 ack: the publisher's own delay, the wait behind the 64-row window and the drain after the
 load stops are all in it. The schedule does not wait for the broker, so a broker that falls
 behind shows a growing latency rather than a slower test. A row that was never
-acknowledged is in no percentile, so once `in flight` or `never sent` is not 0 the
+acknowledged is in no percentile, so once `attempted` or `never sent` is not 0 the
 percentiles are of the rows that did well.
 
 **What became of the rest**, each offered row in one column. The drain is the minute after
@@ -125,12 +129,16 @@ the load stops.
 | Column | Rows |
 |---|---|
 | `acked late` | acknowledged during the drain: late, and safe |
-| `in flight` | sent, and unanswered when the drain ended: the broker may have them or not |
-| `never sent` | still behind the window then, so the broker never saw them |
+| `attempted, unanswered` | a send was begun, and no answer had come when the drain ended: the broker may have them or not |
+| `never sent` | no send was ever begun, so the broker never saw them |
 | `rejected` | refused by the broker |
 | `dropped` | did not fit the publisher's 16 MiB outbox |
 
-A sortie would go on sending the third and fourth; the benchmark discards them.
+`attempted` does not mean written. A connection that closes under a send raises the same
+way whether the frame had left or not, so the publisher cannot tell the two apart, and
+neither can this column.
+
+A sortie would go on sending the second and third; the benchmark discards them.
 `disconnects` counts connections that closed or were refused.
 
 **/livez.** `slowest /livez` is asked every second and waited for up to 30 s. `kubelet
@@ -146,20 +154,22 @@ stamp. A sample that could not be read is counted as missed, never as nothing wa
 to about 75 s is the design, not a backlog: rows wait for the minute's flush, five seconds
 for the seal, and a publish pass every ten.
 
-**Which role is behind** is the second table under each run: the work that role's next pass
-would take. `longest without a break` is the figure to read, since a role that keeps up
-empties its queue within a pass or two.
+**Which role is behind** is the second table under each run: the work waiting for that
+role, counted as below. `longest without a break` is the figure to read, since a role that
+keeps up empties its queue within a pass or two.
 
 | Work due to | Counts |
 |---|---|
 | `seal` | files the appender has cut and nobody has written |
 | `compact` | files litelink's merge rule takes now |
-| `publish` | files sealed before the last flush, and merged files owed a swap |
+| `publish` | files a pass without a flush would push or swap in now, by litelink's own rule, and unpublished files written before the last flush |
 | `clean` | published rows still in the buffer |
 | `clean files`, `clean-published` | deletions past their grace period |
 
 What the design holds back is apart, in `result.json`'s `backlog.kept_at_end`: files sealed
-since the last flush, published files kept in staging, and deletions in their grace.
+since the last flush that compaction may still merge, which wait for the next one, merged
+files whose swap waits until they are finished, published files kept in staging, and
+deletions in their grace.
 
 **Peak RSS** is the most seen at one sample a second, summed over the container's processes,
 or the role's own high-water mark when that is more. It is not a cgroup's charge: shared
@@ -168,11 +178,13 @@ exited between two samples is missed. A probe of 0.34.3 lives about 50 ms, so mo
 So a peak near a limit is a reason to measure in a container, and one under it does not
 prove the limit is enough. `anon` is the part the kernel cannot reclaim.
 
-**Teardown.** One process owns a run, `_load_keep.py`: it starts every service, and kills
-all of them and deletes the logs when the run ends, when `load.py` dies in any way, and
-when a service dies by itself, which fails the run. Killing `load.py` and its keeper in
-the same instant is the one thing that leaves processes behind. The broker's control token
-is written to its standard input and is never in a file.
+**Teardown.** One process owns a run, `_load_keep.py`: it starts every service and every
+setup command, and kills all of them and deletes the logs when the run ends, when
+`load.py` dies in any way, and when a service dies by itself, which fails the run. Killing
+`load.py` and its keeper in the same instant is the one thing that leaves a run's processes
+behind. Before the first run, `load.py` itself asks git, the install and RustFS for their
+versions; those commands are not the keeper's, and end by themselves. The broker's control
+token is written to its standard input and is never in a file.
 
 Where the defaults come from:
 
@@ -193,3 +205,31 @@ limits that are enforced, a kubelet that restarts what it finds unhealthy, and t
 retention and sweeps. `clean` deletes a superseded file only after 15 minutes and `clean-published`
 after an hour, so a run shorter than that times their passes and not their deletes:
 `--seconds 1500` reaches the first.
+
+### The reported session
+
+The figures in the CHANGELOG and in
+[#303](https://github.com/nhobin219/streamcast/pull/303) are one session: 33 runs of 240 or
+300 s, made on 2026-12-26 on an 8-core Graviton2 at 5a6d3cb. The verdict, and what qualifies
+it, is [that pull request's summary](https://github.com/nhobin219/streamcast/pull/303):
+the runs give no reason to grow the office's node for 100 sorties, and do not prove that it
+is big enough. They leave out all that the paragraph above lists, and these limits are the
+session's own:
+
+- **The host was shared.** Another tenant ran on the measured CPUs during parts of the 12-
+  and 200-publisher runs, up to 0.47 vCPU, and lightly in some at 5.2 rows/s. The `other`
+  column has it.
+- **They say nothing about slow growth.** No run is long enough for a delete past its grace
+  or for memory that climbs over hours. The two longer runs, of 25 and 90 minutes, were made
+  before the accounting was right and are withdrawn.
+- **Most configurations ran once.** Only 100 publishers at 1.3 and at 5.2 rows/s ran twice,
+  and at 5.2 the two p99s differ by up to 19 times.
+- **The rig was a sandbox** that refused `/dev/shm` and `oom_score_adj`: the roles' status
+  files were on disk, and the supervisor skipped that step.
+- **`publish` was counted differently**: files written before the last flush, and every
+  file owed a swap. A finished file waiting for a pass between two flushes is not in those
+  figures, so a 0 there does not say that the role had nothing to do.
+
+The raw records, `results.json` and `raw.tar.gz` with every log and sample, are in the
+artifacts of the sortie that made them, under `bench-load-pr303-rerun/`. They are not in
+this repository.

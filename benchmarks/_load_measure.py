@@ -19,7 +19,7 @@ from pathlib import Path
 
 from _load_keep import children
 from litelink import LogConfig
-from litelink._maintenance import merges, stretches
+from litelink._maintenance import merges, stable_prefix, stretches
 from litelink._table import DataFile
 
 from streamcast._maintain import _PUBLISH_FLUSH_LAG, FLUSH_EVERY
@@ -232,9 +232,12 @@ class Disk:
 class Backlog:
     """What each role has to do, as of one read of the log's own bookkeeping.
 
-    `due` is work a role's next pass would take, so a figure that stays up is
-    a role falling behind. `kept` is what no pass would take yet: files the
-    design holds back or retains. Its growth says nothing about any role."""
+    `due` is work waiting for a role, so a figure that stays up is a role
+    falling behind. For `publish` that is what a pass without `flush` would
+    take now, and what was written before the last flush, which a flushed pass
+    should have taken. `kept` is what waits for a later flush, for its
+    file to be finished or for a grace period to end: the design holds it back,
+    and its growth says nothing about any role."""
 
     unpublished_rows: int
     oldest_unpublished_s: float
@@ -280,12 +283,23 @@ class Backlog:
             ).fetchall()
 
         config = LogConfig.from_json(meta["config"])
-        # A flushed publish takes every sealed file; the passes between two
-        # flushes leave what compaction may still merge.
+        files = [
+            DataFile(
+                path,
+                (database.parents[1] / path).stat().st_size,
+                end - start,
+                start,
+                end,
+            )
+            for path, start, end, _ in staged
+        ]
+        # A flushed publish takes every sealed file, and the passes between
+        # two flushes only what compaction has finished with.
         flushed = (now - _PUBLISH_FLUSH_LAG) // FLUSH_EVERY * FLUSH_EVERY
         flushed += _PUBLISH_FLUSH_LAG
-        unpublished = [named for _, _, end, named in staged if end > through + 1]
-        late = sum(named < flushed for named in unpublished)
+        unpublished = {path for path, _, end, _ in staged if end > through + 1}
+        late = {path for path, _, _, named in staged if named < flushed} & unpublished
+        ordinary = _publishable(files, config, through + 1, swaps)
         grace = (
             config.staging_snapshot_retention.total_seconds(),
             config.published_snapshot_retention.total_seconds(),
@@ -299,16 +313,15 @@ class Backlog:
             oldest_unpublished_s=0.0 if stamped is None else now - stamped[0] / 1e6,
             due={
                 "seal": unsealed,
-                "compact": _mergeable(
-                    database.parents[1], staged, config, through + 1, swaps
-                ),
-                "publish": late + len(swaps),
+                "compact": _mergeable(files, config, through + 1, swaps),
+                "publish": len(late | ordinary),
                 "clean": max(0, through + 1 - first) if first else 0,
                 "clean files": expired[False],
                 "clean-published": expired[True],
             },
             kept={
-                "sealed, before their flush": len(unpublished) - late,
+                "sealed, before their flush": len(unpublished - late - ordinary),
+                "merged, before their swap": len(swaps - ordinary),
                 "published, in staging": len(staged) - len(unpublished),
                 "deletes in grace, staging": sum(not d[0] for d in deletes)
                 - expired[False],
@@ -318,27 +331,34 @@ class Backlog:
         )
 
 
+def _publishable(
+    files: list[DataFile], config: LogConfig, floor: int, swaps: set[str]
+) -> set[str]:
+    """The files a publish without `flush` would push or swap in now.
+
+    litelink's own rule (`WriteHandle._settled`, `Maintenance.swap_window`),
+    from the same `stable_prefix` those read: every file compaction has
+    finished with, whenever it was sealed, and with `compact_max_files` the
+    in-progress file too, once it is owed a swap."""
+    settled = stable_prefix(files, config.compact_size, config.compact_min_files)
+    taken = {f.path for f in files[:settled] if f.end > floor or f.path in swaps}
+    if config.compact_max_files is not None:
+        for stretch in stretches(files, config.compact_size):
+            head = stretch.files[0]
+            if stretch.open and head.end <= floor and head.path in swaps:
+                taken.add(head.path)
+
+    return taken
+
+
 def _mergeable(
-    root: Path,
-    staged: list[tuple[str, int, int, int]],
-    config: LogConfig,
-    floor: int,
-    swaps: set[str],
+    files: list[DataFile], config: LogConfig, floor: int, swaps: set[str]
 ) -> int:
     """How many files a compaction pass would merge now.
 
     litelink's own rule, private as it is, because the count of small files is
     not one: it leaves an in-progress file alone until enough waits behind it.
     A push in flight can hold some of them for the seconds it takes."""
-    files = []
-    for path, start, end, _ in staged:
-        try:
-            size = (root / path).stat().st_size
-        except FileNotFoundError:  # replaced since the read
-            return 0
-
-        files.append(DataFile(path, size, end - start, start, end))
-
     return sum(
         len(run)
         for stretch in stretches(files, config.compact_size)
