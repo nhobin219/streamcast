@@ -631,6 +631,10 @@ def traffic_report(outputs: list[Path], traffic: Traffic, seconds: float) -> dic
     }
 
 
+def publishers_finished(outputs: list[Path], finished: set[str]) -> bool:
+    return all(output.stem in finished for output in outputs)
+
+
 def measure(
     running: Office, traffic: Traffic, seconds: float, rig: Rig, out: Path
 ) -> dict:
@@ -680,7 +684,9 @@ def measure(
         with kubelet.asking(), patient.asking():
             until(stop)
             loaded = len(watch.samples) - 1
-            until(stop + ACK_DRAIN_S + 10, lambda done: len(done) == len(outputs))
+            until(
+                stop + ACK_DRAIN_S + 10, lambda done: publishers_finished(outputs, done)
+            )
             until(stop + PUBLISH_DRAIN_S, lambda _: watch.published())
 
     return {

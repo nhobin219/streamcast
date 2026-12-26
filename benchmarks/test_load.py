@@ -154,6 +154,22 @@ def test_the_cpu_columns_add_up_to_the_whole_cores():
     assert spent["other"] == pytest.approx(0.05)
 
 
+@pytest.mark.parametrize(
+    ("workers", "finished", "complete"),
+    [(3, 0, False), (4, 1, False), (3, 3, True)],
+    ids=["setup only", "some publishers", "all publishers"],
+)
+def test_setup_commands_do_not_count_as_publishers(
+    tmp_path, workers, finished, complete
+):
+    outputs = [tmp_path / f"publishers-{worker}.json" for worker in range(workers)]
+    done = {"init-registry", "retain", "oom-score"} | {
+        output.stem for output in outputs[:finished]
+    }
+
+    assert load.publishers_finished(outputs, done) is complete
+
+
 # -- what the publishers lost ------------------------------------------------------
 
 
