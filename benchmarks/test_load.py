@@ -336,13 +336,13 @@ def test_a_missed_sample_is_not_a_published_log():
         for at, unpublished in enumerate([none, late, None, later, None, none])
     ]
 
-    report = load.backlog_report(samples, 2)
+    report = load.publication_lag_report(samples, 2)
 
     assert report["samples"] == 3
     assert report["missed"] == 1
     assert report["worst_unpublished_s"] == 40
     assert load.lag({"unpublished": report}) == "40 (1 missed)"
-    assert load.lag({"unpublished": load.backlog_report([samples[2]], 0)}) == (
+    assert load.lag({"unpublished": load.publication_lag_report([samples[2]], 0)}) == (
         "n/a (1 missed)"
     )
 

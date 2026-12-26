@@ -145,7 +145,8 @@ way whether the frame had left or not, so the publisher cannot tell the two apar
 neither can this column.
 
 A sortie would go on sending the second and third; the benchmark discards them.
-`disconnects` counts connections that closed or were refused.
+`disconnects` counts connections that closed or were refused, from the first connection,
+before the load starts, to the end of the ack drain described above.
 
 **/livez.** `slowest /livez` is asked every second and waited for up to 30 s. `kubelet
 checks failed` asks as the chart's liveness probe does, every 10 s with a 5 s timeout, and
@@ -170,10 +171,10 @@ prove the limit is enough. `anon` is the part the kernel cannot reclaim.
 In the containers table, the CPU columns are in vCPU. `all of it` is the total for the
 container and its subprocesses. The broker's CPU is shown under `role vCPU`. `anon` is
 the peak sampled sum of anonymous RSS in MiB, and `limit` is the configured memory limit
-in MiB. `worst pass age s` is the maximum sampled time since the role last finished a
-pass without an error. The supervisor supplies the role's restart count, and
-`distinct errors` counts different pass and retention error messages observed in the
-role's status. RSS, pass age and both `/livez` columns also cover the drain.
+in MiB. The supervisor supplies the role's restart count, and `distinct errors` counts
+different pass and retention error messages observed in the role's status. The broker
+writes no such status, so its `distinct errors` is `-`: not measured. RSS, `restarts`,
+`distinct errors` and both `/livez` columns also cover the drain.
 
 **Teardown.** One process owns a run, `_load_keep.py`: it starts every service and every
 setup command, and kills all of them and deletes the logs when the run ends, when

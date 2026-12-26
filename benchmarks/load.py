@@ -364,8 +364,6 @@ class Role:
     """The most RSS seen in its container: a sum over its processes, a probe
     included, or its role's own high-water mark if that is higher."""
     peak_anon_mib: float = 0.0
-    worst_pass_age_s: float = 0.0
-    end_pass_age_s: float = 0.0
     restarts: int = 0
     exits: list[dict] = field(default_factory=list)
     errors: set[str] = field(default_factory=set)
@@ -451,8 +449,6 @@ class Watch:
 
         status = self._office.status(name)
         for done in status["last_pass"].values():
-            role.end_pass_age_s = time.time() - (done["ok_at"] or 0)
-            role.worst_pass_age_s = max(role.worst_pass_age_s, role.end_pass_age_s)
             if done["error"]:
                 role.errors.add(done["error"])
 
@@ -526,7 +522,7 @@ def cpu(first: Sample, last: Sample) -> dict[str, Any]:
     }
 
 
-def backlog_report(samples: list[Sample], stopped: int) -> dict:
+def publication_lag_report(samples: list[Sample], stopped: int) -> dict:
     """Publication lag and sampling coverage during the load."""
     loaded = samples[: stopped + 1]
     read = [sample.unpublished for sample in loaded if sample.unpublished is not None]
@@ -697,7 +693,7 @@ def measure(
             "caught_up": watch.published(),
             "caught_up_after_s": watch.samples[-1].at - stop,
         },
-        "unpublished": backlog_report(watch.samples, loaded),
+        "unpublished": publication_lag_report(watch.samples, loaded),
         "passes_refused": {r: refusals(out / f"{r}.log") for r in ROLES},
     }
 
@@ -764,16 +760,18 @@ def row(result: dict | None = None) -> str:
 
 def containers_table(result: dict) -> str:
     lines = [
-        "| container | role vCPU | supervisor | probes | all of it | sampled peak RSS sum MiB | anon | limit | worst pass age s | restarts | distinct errors |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| container | role vCPU | supervisor | probes | all of it | sampled peak RSS sum MiB | anon | limit | restarts | distinct errors |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, c in result["containers"].items():
         used = c["vcpu"]
+        # Only a role writes a status to read errors from.
+        errors = len(c["errors"]) if name in ROLES else "-"
         lines.append(
             f"| {name} | {shown(used['role'], 3)} | {shown(used['supervisor'], 3)} |"
             f" {shown(used['probes'], 3)} | {shown(used['whole'], 3)} |"
             f" {c['peak_mib']:.0f} | {c['peak_anon_mib']:.0f} | {c['limit_mib']} |"
-            f" {c['worst_pass_age_s']:.0f} | {c['restarts']} | {len(c['errors'])} |"
+            f" {c['restarts']} | {errors} |"
         )
 
     return "\n".join(lines)
