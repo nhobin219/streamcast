@@ -53,7 +53,7 @@ it to be discovered.
 
 ## `bench-load`: a broker and its roles under a fleet
 
-The others time one call. `bench-load` asks whether a deployment holds: a real
+The others time one call. `bench-load` watches one deployment under a load: a real
 `streamcast serve` with the five maintenance roles under `streamcast-supervise`,
 configured as sortie's broker is, on two CPUs, for minutes, while N publishers send
 what N sorties send. Each value of `--publishers`, `--rate` and `--probes` is a run of

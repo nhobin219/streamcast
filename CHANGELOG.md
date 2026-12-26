@@ -7,6 +7,26 @@ All notable changes are recorded here. Versions follow
 The 0.1.0 entry describes what the library is rather than what changed, since
 there was nothing to have changed from. Everything above it is ordinary.
 
+## Unreleased
+
+### Added
+
+- `just bench-load` runs a real broker and its five supervised roles on two
+  CPUs under N publishers, and reports acks, losses, CPU by process, lag and
+  each role's due work (AGE-61). A development tool: no distribution changes.
+  Measured with it, 0.34.2's role probes against 0.34.3's (#301), and against
+  none. 100 publishers at 1.3 rows/s each, 300 s a run, two runs of each in
+  one session on one 8-core Graviton2, broker and roles on 2 of the cores:
+
+  | probes | probe CPU, vCPU | broker and roles, vCPU | ack p50, ms | ack p99, ms |
+  |---|---|---|---|---|
+  | 0.34.2's | 0.89, 0.84 | 0.11, 0.11 | 12, 11 | 75, 84 |
+  | 0.34.3's | 0.03, 0.03 | 0.11, 0.12 | 10, 10 | 24, 22 |
+  | none | 0, 0 | 0.11, 0.11 | 10, 10 | 21, 21 |
+
+  Every row was acknowledged. The log starts empty, there is one stream, and
+  the object store is on loopback, so this does not size a deployment.
+
 ## 0.34.3 — 2026-12-25
 
 ### Changed

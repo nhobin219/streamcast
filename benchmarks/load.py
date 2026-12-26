@@ -724,7 +724,8 @@ def measure(
 
 
 def shown(value: float | None, digits: int = 2) -> str:
-    return "n/a" if value is None else f"{value:.{digits}f}"
+    # `z`: a difference of two tick counts can round to -0.00.
+    return "n/a" if value is None else f"{value:z.{digits}f}"
 
 
 def livez_failures(result: dict) -> str:
