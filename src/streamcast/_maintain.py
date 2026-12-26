@@ -25,11 +25,13 @@ its own process when it is heavy on CPU or the network:
 | `seal` | `seal()`, flushed per `flush_every` | pure-Python CPU work; bounds the unsealed tail |
 | `compact` | `compact()` | the heaviest CPU work; beside `seal` it would delay it |
 | `publish` | `publish()`, flushed per `flush_every` | the network: one push to a slow bucket can take a minute |
-| `clean` | `evict()`, `reclaim("buffer")`, `reclaim("staging")`, `sweep("staging")` | local disk, freed promptly |
+| `clean` | `evict("buffer")` in chunks, `evict("staging")`, `reclaim("staging")`, `sweep("staging")`, then optional `reclaim("buffer")` | local disk, freed promptly |
 | `clean-published` | `reclaim("published")`, `sweep("published")` | deletes and listing on the published table |
 
-Local cleanup is one process, in that order: eviction queues the files
-`reclaim` deletes, and both are metadata commits that finish in milliseconds.
+Local cleanup is one process, in that order. Buffer eviction deletes rows in
+SQLite. Staging eviction and reclaim update metadata, with eviction queuing
+files for reclaim to delete. The sweep clears stranded staging metadata
+before any buffer vacuum copies live SQLite pages.
 The published table's cleanup is apart because on object storage it is
 network calls, and a slow listing of a bucket must not delay freeing local
 disk. **`evict()` is what deletes buffer rows confirmed published** — `seal()`
@@ -80,7 +82,7 @@ import msgspec
 from streamcast_client._passes import Completed as Completed
 from streamcast_client._passes import Failed as Failed
 
-from streamcast import _metadata, _plan, _replicate, _retention, _spill
+from streamcast import _buffer, _metadata, _plan, _replicate, _retention, _spill
 from streamcast._process import popen
 from streamcast_supervise._names import Role
 
@@ -256,14 +258,17 @@ def _publish(log: litelink.WriteHandle, flush: bool) -> None:
 
 
 def _clean(log: litelink.WriteHandle, _flush: bool) -> None:
-    # In this order: eviction queues the files `reclaim` deletes. `evict()`
-    # is both tables — the buffer rows confirmed published, and the staging
-    # files the published table holds. This explicit `reclaim("buffer")`
-    # vacuums free pages, regardless of `vacuum_free_ratio`, and can block appends.
-    log.evict()
-    log.reclaim("buffer")
+    # In this order: eviction queues the files `reclaim` deletes, and the
+    # staging files are what proves to litelink that a buffer row is published.
+    # So staging gives up only what the buffer's own pass covered: a publish
+    # that lands while it runs would otherwise lose its proof before its rows,
+    # and they would stay buffered until the next seal is published. Copying
+    # live buffer pages in a vacuum can wait until after those files are freed.
+    end = _buffer.evict(log)
+    log.evict("staging", end_offset=end)
     log.reclaim("staging")
     log.sweep("staging")
+    _buffer.vacuum(log)
 
 
 def _clean_published(log: litelink.WriteHandle, _flush: bool) -> None:

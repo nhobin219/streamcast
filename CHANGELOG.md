@@ -14,21 +14,61 @@ there was nothing to have changed from. Everything above it is ordinary.
 - `just bench-load` runs a real broker and its five supervised roles on two
   CPUs under N publishers, and reports acks, losses, CPU by process and lag
   (AGE-61). A development tool: no distribution changes.
-  Measured with it, the whole 0.34.2 release against this one, whose `src/` is
-  0.34.3's (#301), with role probes on and off. 100 publishers at 1.3 rows/s
+  Measured with it, the whole 0.34.2 release against a checkout with 0.34.3's
+  `src/`, with role probes on and off. 100 publishers at 1.3 rows/s
   each, 300 s a run, two runs of each in one session on one 8-core Graviton2,
   broker and roles on 2 of the cores:
 
   | probes | probe CPU, vCPU | broker and roles, vCPU | ack p50, ms | ack p99, ms |
   |---|---|---|---|---|
   | 0.34.2's, on 0.34.2 | 0.89, 0.84 | 0.11, 0.11 | 12, 11 | 75, 84 |
-  | 0.34.3's, on this one | 0.03, 0.03 | 0.11, 0.12 | 10, 10 | 24, 22 |
-  | none, on this one | 0, 0 | 0.11, 0.11 | 10, 10 | 21, 21 |
+  | 0.34.3's, on 0.34.3's | 0.03, 0.03 | 0.11, 0.12 | 10, 10 | 24, 22 |
+  | none, on 0.34.3's | 0, 0 | 0.11, 0.11 | 10, 10 | 21, 21 |
 
   Every row was acknowledged. The probe CPU is counted by process; the other
   columns compare whole configurations. The log starts empty, there is one
   stream, and the object store is on loopback, so this does not size a
   deployment.
+
+### Changed
+
+- `buffer.db` reuses freed pages. With at least 8 MiB free, the cleaner vacuums
+  when the preflight estimates at most 2 MiB of live pages or when the file
+  exceeds twice the peak live allocation seen before the last five productive
+  clean passes. This returns space from a large publication outage even on an
+  active stream.
+  An explicit `vacuum_free_ratio` replaces this heuristic and still uses
+  the 8 MiB floor. Appends wait during the live-page copy, which can exceed
+  the preflight estimate if a writer refills the buffer before the vacuum locks
+  it. A restore from a WAL replica downloads any free pages still in the file.
+  At 60 rows/s of 64 KiB each on the same ARM64 host, a policy of vacuuming at
+  95% free, from an earlier revision of this change, kept a 27.93 MiB allocation
+  through eight publish/clean cycles. The rolling policy returned it to 2.99 MiB
+  in an 18.8 ms vacuum, with longest append latency of 19.1 ms versus 9.0 ms
+  under the 95% policy.
+
+### Fixed
+
+- The `clean` role frees a log's published buffer rows in paced deletes
+  targeting 2 MiB of the oldest eligible rows, including per-column record
+  overhead for sparse schemas (AGE-61). It raises that target
+  as needed to keep up with appends. After 20 seconds of paced cleanup it
+  requests a single delete for the rest of the pass's published prefix, so
+  write-lock contention can cause a longer stall without leaving a growing
+  cleanup backlog. Staging cleanup stops at the prefix the buffer has cleared.
+  In a local comparison on a published 30,000-row log with 1,100 nullable
+  strings and one one-byte value per row, the largest paced delete freed
+  2.45 MiB with the per-column estimate, down from 39.16 MiB.
+  In a 310-second paired ARM64 run with 100-row frames, the old cleaner on
+  `main` and the paced cleaner both cleared all five published prefixes.
+  They acknowledged 17,901 and 18,835 rows/s, with longest gaps of 1.479 s
+  and 0.508 s respectively. The paced cleaner reused a 315 MiB buffer after
+  the second minute. In paired 100-publisher runs on the same host, an earlier
+  revision of this change and the paced cleaner had ack p99s of 68.9 and
+  53.6 ms at 1,040 rows/s, and 192.6 and 150.9 ms at 1,556 rows/s. The longest
+  gaps were 0.135 and 0.137 s at the lower rate, and 0.165 and 0.104 s at the
+  higher rate. That earlier revision had recorded a 107 ms ack p99 in its first
+  100-publisher run at 1,556 offered rows/s with the broker on two CPUs.
 
 ## 0.34.3 — 2026-12-25
 
