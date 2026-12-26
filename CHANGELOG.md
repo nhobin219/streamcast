@@ -12,8 +12,8 @@ there was nothing to have changed from. Everything above it is ordinary.
 ### Added
 
 - `just bench-load` runs a real broker and its five supervised roles on two
-  CPUs under N publishers, and reports acks, losses, CPU by process, lag and
-  each role's due work (AGE-61). A development tool: no distribution changes.
+  CPUs under N publishers, and reports acks, losses, CPU by process and lag
+  (AGE-61). A development tool: no distribution changes.
   Measured with it, the whole 0.34.2 release against this one, whose `src/` is
   0.34.3's (#301), with role probes on and off. 100 publishers at 1.3 rows/s
   each, 300 s a run, two runs of each in one session on one 8-core Graviton2,

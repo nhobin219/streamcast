@@ -160,23 +160,6 @@ stamp. The worst age and the sample counts cover the load window only. A missed 
 counts as a missed sample. Up to about 75 s is the design: rows wait for the minute's
 flush, five seconds for the seal, and a publish pass every ten.
 
-**Which role is behind** is the second table under each run: the work waiting for that
-role, counted as below. `longest without a break` is the figure to read, since a role that
-keeps up empties its queue within a pass or two.
-
-| Work due to | Counts |
-|---|---|
-| `seal` | files the appender has cut and nobody has written |
-| `compact` | files litelink's merge rule takes now |
-| `publish` | files a pass without a flush would push or swap in now, by litelink's own rule, and unpublished files written before the last flush |
-| `clean` | published rows still in the buffer |
-| `clean files`, `clean-published` | deletions past their grace period |
-
-What the design holds back is apart, in `result.json`'s `backlog.kept_at_end`: files sealed
-since the last flush that compaction may still merge, which wait for the next one, merged
-files whose swap waits until they are finished, published files kept in staging, and
-deletions in their grace.
-
 **Peak RSS** is the most seen at one sample a second, summed over the container's processes,
 or the role's own high-water mark when that is more. It is not a cgroup's charge: shared
 pages count once for each process, page cache does not count, and a process that peaked and
@@ -240,9 +223,6 @@ session's own:
   and at 5.2 the two p99s differ by up to 19 times.
 - **The rig was a sandbox** that refused `/dev/shm` and `oom_score_adj`: the roles' status
   files were on disk, and the supervisor skipped that step.
-- **`publish` was counted differently**: files written before the last flush, and every
-  file owed a swap. A finished file waiting for a pass between two flushes is not in those
-  figures, so a 0 there does not say that the role had nothing to do.
 
 The raw records, `results.json` and `raw.tar.gz` with every log and sample, are in the
 artifacts of the sortie that made them, under `bench-load-pr303-rerun/`. They are not in
